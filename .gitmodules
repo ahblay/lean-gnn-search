@@ -1,0 +1,3 @@
+[submodule "LeanSearch-v2"]
+	path = LeanSearch-v2
+	url = https://github.com/frenzymath/LeanSearch-v2
