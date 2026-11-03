@@ -1,0 +1,58 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ---- Virtual environments ----
+venv/
+.venv/
+env/
+
+# ---- Secrets & local config ----
+.env
+.env.*
+!.env.example
+config.local.yaml
+
+# ---- Lean / Lake ----
+.lake/
+lake-packages/
+
+# ---- Data, models, embeddings (too large for git) ----
+data/
+checkpoints/
+models/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.npy
+*.npz
+*.parquet
+
+# ---- Experiment outputs & logs ----
+reports/
+runs/
+wandb/
+lightning_logs/
+outputs/
+logs/
+*.log
+
+# ---- Jupyter ----
+.ipynb_checkpoints/
+
+# ---- Editors & OS ----
+.vscode/
+.idea/
+*.swp
+.DS_Store
