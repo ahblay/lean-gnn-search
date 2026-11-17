@@ -1,0 +1,7 @@
+# Packages for the embedding job, installed on Vulcan by setup_env.sh.
+# torch and numpy: Alliance's prebuilt packages (compiled for its GPUs), installed first.
+torch
+numpy
+# Pinned to the versions tested locally; installed from PyPI.
+transformers==5.23.0
+sentence-transformers==6.3.0

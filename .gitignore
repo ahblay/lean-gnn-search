@@ -56,3 +56,10 @@ logs/
 .idea/
 *.swp
 .DS_Store
+
+# ---- Cluster ----
+hf_cache/
+slurm-*.out
+*.sif
+
+claude/
