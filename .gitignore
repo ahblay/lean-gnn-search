@@ -1,3 +1,7 @@
+# ---- specific large files ----
+mathlib_declarations.filtered.jsonl
+
+
 # ---- Python ----
 __pycache__/
 *.py[cod]
