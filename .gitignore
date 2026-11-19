@@ -1,6 +1,8 @@
 # ---- specific large files ----
 mathlib_declarations.filtered.jsonl
-
+names.json
+embeddings.npy
+graph_adjacency.npz
 
 # ---- Python ----
 __pycache__/
