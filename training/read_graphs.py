@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """
 check_graph_files.py: low-memory sanity checks for a dense node-embedding
-matrix (.npy) and a sparse adjacency matrix (.npz from scipy.sparse.save_npz).
+matrix (.npy) and a sparse adjacency matrix (.npz). The .npz can be either
+scipy.sparse.save_npz output (csr/csc/coo) or an edge list with members
+src.npy, dst.npy, optional weight.npy, and n.npy (node count).
 
 Neither file is ever loaded whole. The .npy is read in fixed-size row chunks
 straight from disk, and each array inside the .npz is streamed out of the zip
@@ -311,13 +313,16 @@ class EdgeStats:
     the entry set equals its transpose, up to a ~2**-64 chance of a false pass.
     That lets us test A == A.T without holding A or A.T in memory."""
 
-    def __init__(self, nrows, ncols):
+    def __init__(self, nrows, ncols, labels=("row", "col")):
         self.nrows, self.ncols = nrows, ncols
+        self.labels = labels
         self.square = nrows == ncols
         self.out_deg = np.zeros(nrows, dtype=np.int64)
         self.in_deg = np.zeros(ncols, dtype=np.int64)
         self.entries = 0
         self.self_loops = 0
+        self.upper = 0  # entries with i < j
+        self.lower = 0  # entries with i > j
         self.h_fwd = 0
         self.h_rev = 0
         self._m = np.uint64(max(nrows, ncols))
@@ -332,6 +337,8 @@ class EdgeStats:
         if not self.square:
             return
         self.self_loops += int(np.count_nonzero(i == j))
+        self.upper += int(np.count_nonzero(i < j))
+        self.lower += int(np.count_nonzero(i > j))
         iu, ju = i.astype(np.uint64), j.astype(np.uint64)
         key = iu * self._m
         key += ju
@@ -357,6 +364,23 @@ def vector_header(zf, name):
     return int(shape[0]), dtype
 
 
+EDGE_LIST_ALIASES = {
+    "row": ("src", "source", "row", "u"),
+    "col": ("dst", "target", "col", "v"),
+    "data": ("weight", "weights", "data", "w", "values"),
+    "size": ("n", "num_nodes", "n_nodes", "N", "shape"),
+}
+
+
+def _find_edge_list(names):
+    """Map roles to member keys for an edge-list .npz, or None if it isn't one."""
+    found = {role: next((a for a in aliases if a in names), None)
+             for role, aliases in EDGE_LIST_ALIASES.items()}
+    if found["row"] is None or found["col"] is None:
+        return None
+    return found
+
+
 def check_adjacency(path, chunk_bytes, rep):
     print(f"\n=== Adjacency: {path}")
     rep.info(f"file size {human(os.path.getsize(path))}")
@@ -375,15 +399,35 @@ def check_adjacency(path, chunk_bytes, rep):
                 zi.compress_type, f"method {zi.compress_type}")
             rep.info(f"member {zi.filename:<13} {comp:<9} {human(zi.file_size):>10} "
                      f"({human(zi.compress_size)} on disk)")
-        if "format" not in names or "shape" not in names:
-            rep.fail("no format.npy/shape.npy, so this was not written by scipy.sparse.save_npz "
-                     f"(members: {', '.join(names)})")
-            return None
-
-        fmt = read_small(zf, names["format"]).item()
-        fmt = fmt.decode() if isinstance(fmt, bytes) else str(fmt)
-        shape = tuple(int(v) for v in read_small(zf, names["shape"]).ravel())
-        rep.info(f"format={fmt}, shape={shape}")
+        edge = None
+        if "format" in names and "shape" in names:
+            fmt = read_small(zf, names["format"]).item()
+            fmt = fmt.decode() if isinstance(fmt, bytes) else str(fmt)
+            shape = tuple(int(v) for v in read_small(zf, names["shape"]).ravel())
+            rep.info(f"scipy.sparse layout: format={fmt}, shape={shape}")
+        else:
+            edge = _find_edge_list(names)
+            if edge is None:
+                rep.fail("unrecognized layout: expected scipy.sparse.save_npz members (format, "
+                         "shape, ...) or an edge list (src, dst, [weight], n); "
+                         f"found: {', '.join(names)}")
+                return None
+            if edge["size"] is None:
+                rep.fail("edge list has no node-count member (looked for "
+                         f"{', '.join(EDGE_LIST_ALIASES['size'])}), so its size is unknown")
+                return None
+            size = read_small(zf, names[edge["size"]]).ravel()
+            if size.size == 1:
+                shape = (int(size[0]), int(size[0]))
+            elif size.size == 2:
+                shape = (int(size[0]), int(size[1]))
+            else:
+                rep.fail(f"{edge['size']}.npy should hold a node count but has {size.size} values")
+                return None
+            fmt = "edgelist"
+            weights = f"{edge['data']}.npy" if edge["data"] else "none"
+            rep.info(f"edge-list layout: edges {edge['row']} -> {edge['col']}, weights {weights}, "
+                     f"node count from {edge['size']}.npy, shape={shape}")
         if len(shape) != 2:
             rep.fail(f"expected a 2-D matrix, got shape {shape}")
             return None
@@ -398,13 +442,20 @@ def check_adjacency(path, chunk_bytes, rep):
         try:
             if fmt in ("csr", "csc"):
                 stats, nnz = _check_compressed(zf, names, fmt, nrows, ncols, chunk_elems, rep)
-            elif fmt == "coo":
-                stats, nnz = _check_coo(zf, names, nrows, ncols, chunk_elems, rep)
+                data_key = "data"
+            elif fmt in ("coo", "edgelist"):
+                keys = edge or {"row": "row", "col": "col",
+                                "data": "data" if "data" in names else None}
+                stats, nnz = _check_coo(zf, names, keys, nrows, ncols, chunk_elems, rep)
+                data_key = keys["data"]
             else:
                 rep.fail(f"format '{fmt}' is not supported by this script (only csr, csc, coo)")
                 return {"shape": shape, "stats": None}
             if nnz is not None:
-                _check_data(zf, names, nnz, chunk_elems, rep)
+                if data_key:
+                    _check_data(zf, names, data_key, nnz, chunk_elems, rep)
+                else:
+                    rep.info("no weight member, so every listed edge counts as a 1")
         except (zipfile.BadZipFile, EOFError, ValueError, OSError) as e:
             # Keep the shape so the size cross-check still runs.
             rep.fail(f"archive contents are damaged: {type(e).__name__}: {e}")
@@ -500,29 +551,49 @@ def _check_compressed(zf, names, fmt, nrows, ncols, chunk_elems, rep):
     return stats, nnz
 
 
-def _check_coo(zf, names, nrows, ncols, chunk_elems, rep):
-    for key in ("row", "col", "data"):
+def _check_coo(zf, names, keys, nrows, ncols, chunk_elems, rep):
+    """Coordinate lists: scipy COO (row/col/data) or an edge list (src/dst/weight)."""
+    rk, ck, dk = keys["row"], keys["col"], keys["data"]
+    for key in (rk, ck):
         if key not in names:
-            rep.fail(f"coo archive is missing {key}.npy")
+            rep.fail(f"archive is missing {key}.npy")
             return None, None
-    nnz, rdt = vector_header(zf, names["row"])
-    nnz_c, cdt = vector_header(zf, names["col"])
-    nnz_d, _ = vector_header(zf, names["data"])
-    rep.info(f"nnz={nnz:,}, row dtype {rdt}, col dtype {cdt}")
-    if not nnz == nnz_c == nnz_d:
-        rep.fail(f"row/col/data lengths differ: {nnz:,} / {nnz_c:,} / {nnz_d:,}")
+    nnz, rdt = vector_header(zf, names[rk])
+    nnz_c, cdt = vector_header(zf, names[ck])
+    rep.info(f"entries={nnz:,}, {rk} dtype {rdt}, {ck} dtype {cdt}")
+    if nnz_c != nnz:
+        rep.fail(f"{rk}.npy has {nnz:,} entries but {ck}.npy has {nnz_c:,}")
         return None, None
+    if dk is not None:
+        nnz_d, _ = vector_header(zf, names[dk])
+        if nnz_d != nnz:
+            rep.fail(f"{dk}.npy has {nnz_d:,} entries but {rk}/{ck} have {nnz:,}")
 
-    stats = EdgeStats(nrows, ncols)
-    n_oob = 0
+    stats = EdgeStats(nrows, ncols, labels=(rk, ck))
+    n_oob = n_dup = n_unsorted = 0
+    prev = None
     pos = 0
-    prog = Progress("row/col", nnz)
-    with zf.open(names["row"]) as fr, zf.open(names["col"]) as fc:
+    prog = Progress(f"{rk}/{ck}", nnz)
+    with zf.open(names[rk]) as fr, zf.open(names[ck]) as fc:
         read_npy_header(fr)
         read_npy_header(fc)
         for r, c in zip(iter_chunks(fr, rdt, nnz, chunk_elems),
                         iter_chunks(fc, cdt, nnz, chunk_elems)):
             r, c = r.astype(np.int64), c.astype(np.int64)
+            # If entries are in lexicographic (row, col) order, duplicates sit next to
+            # each other, so comparing neighbours finds all of them exactly.
+            dr, dc = np.diff(r), np.diff(c)
+            n_dup += int(np.count_nonzero((dr == 0) & (dc == 0)))
+            n_unsorted += int(np.count_nonzero((dr < 0) | ((dr == 0) & (dc < 0))))
+            del dr, dc
+            if prev is not None:
+                pr, pc = prev
+                if r[0] == pr and c[0] == pc:
+                    n_dup += 1
+                elif r[0] < pr or (r[0] == pr and c[0] < pc):
+                    n_unsorted += 1
+            prev = (int(r[-1]), int(c[-1]))
+
             oob = (r < 0) | (r >= nrows) | (c < 0) | (c >= ncols)
             nb = int(np.count_nonzero(oob))
             n_oob += nb
@@ -532,54 +603,77 @@ def _check_coo(zf, names, nrows, ncols, chunk_elems, rep):
             stats.add(r, c)
             pos += len(oob)
             prog.update(pos)
-        expect_eof(fr, "row.npy")
-        expect_eof(fc, "col.npy")
+        expect_eof(fr, f"{rk}.npy")
+        expect_eof(fc, f"{ck}.npy")
     prog.close()
 
     if n_oob:
-        rep.fail(f"{n_oob:,} entries have row or column indices out of range")
+        rep.fail(f"{n_oob:,} entries have {rk} or {ck} outside [0, {max(nrows, ncols):,}), "
+                 f"i.e. they refer to nodes that don't exist")
     else:
-        rep.ok("all row and column indices are in range")
-    rep.info("duplicate entries are not checked for COO (that would require sorting all edges)")
+        rep.ok(f"all {rk} and {ck} indices are in range")
+
+    order = f"({rk}, {ck})"
+    consequence = ("converting to a scipy matrix sums them into 2s, and they inflate "
+                   "degree counts")
+    if n_unsorted == 0:
+        if n_dup:
+            rep.warn(f"{n_dup:,} duplicate edges (exact count, since entries are sorted by "
+                     f"{order}); {consequence}")
+        else:
+            rep.ok(f"entries are sorted by {order} with no duplicate edges")
+    else:
+        if n_dup:
+            rep.warn(f"at least {n_dup:,} duplicate edges found next to each other; {consequence}")
+        rep.info(f"entries are not sorted by {order}, so duplicate edges can only be "
+                 f"partly checked without sorting the whole list")
     return stats, nnz
 
 
-def _check_data(zf, names, nnz, chunk_elems, rep):
-    n_data, dt = vector_header(zf, names["data"])
+def _check_data(zf, names, key, nnz, chunk_elems, rep):
+    n_data, dt = vector_header(zf, names[key])
     if n_data != nnz:
         return  # already reported
     n_not_one = n_zero = 0
-    prog = Progress("data", nnz)
+    prog = Progress(key, nnz)
     done = 0
-    with zf.open(names["data"]) as f:
+    with zf.open(names[key]) as f:
         read_npy_header(f)
         for chunk in iter_chunks(f, dt, nnz, chunk_elems):
             n_not_one += int(np.count_nonzero(chunk != 1))
             n_zero += int(np.count_nonzero(chunk == 0))
             done += len(chunk)
             prog.update(done)
-        expect_eof(f, "data.npy")
+        expect_eof(f, f"{key}.npy")
     prog.close()
 
     if n_not_one == 0:
-        rep.ok(f"all {nnz:,} stored values are 1 (binary); data dtype {dt}")
+        rep.ok(f"all {nnz:,} values in {key}.npy are 1 (binary); dtype {dt}")
     elif n_not_one == n_zero:
-        rep.warn(f"{n_zero:,} explicitly stored zeros (still binary, but they count as edges "
-                 f"in nnz and degree statistics; eliminate_zeros() removes them)")
+        rep.warn(f"{n_zero:,} values in {key}.npy are 0 (still binary, but those entries count "
+                 f"as edges in the degree statistics; drop them if they mean 'no edge')")
     else:
-        rep.fail(f"{n_not_one - n_zero:,} stored values are neither 0 nor 1, so the matrix is "
-                 f"not binary ({n_zero:,} explicit zeros as well)")
+        extra = f" ({n_zero:,} zeros as well)" if n_zero else ""
+        rep.fail(f"{n_not_one - n_zero:,} values in {key}.npy are neither 0 nor 1, so the "
+                 f"matrix is not binary{extra}")
 
 
 def _report_edge_stats(stats, rep):
     n = stats.nrows
     if n == 0:
         return
-    deg = stats.out_deg
+    a, b = stats.labels
     density = stats.entries / max(stats.nrows * stats.ncols, 1)
-    rep.info(f"stored entries: {stats.entries:,} (avg {stats.entries / n:.2f} per row, "
+    rep.info(f"stored entries: {stats.entries:,} (avg {stats.entries / n:.2f} per node, "
              f"density {density:.3g})")
-    rep.info(f"row degree: min {deg.min():,}, median {np.median(deg):g}, "
+    # Every non-loop entry on one side of the diagonal: each undirected edge stored once.
+    triangular = (stats.square and stats.upper + stats.lower > 0
+                  and (stats.upper == 0 or stats.lower == 0))
+    if triangular:
+        deg, deg_label = stats.out_deg + stats.in_deg, "undirected degree (out + in)"
+    else:
+        deg, deg_label = stats.out_deg, "out-degree"
+    rep.info(f"{deg_label}: min {deg.min():,}, median {np.median(deg):g}, "
              f"mean {deg.mean():.2f}, max {deg.max():,}")
     if not stats.square:
         return
@@ -588,15 +682,23 @@ def _report_edge_stats(stats, rep):
         rep.info(f"{len(iso):,} isolated nodes ({100.0 * len(iso) / n:.2f}%), e.g. {examples(iso)}")
     else:
         rep.info("no isolated nodes")
-    rep.info(f"self-loops (diagonal entries): {stats.self_loops:,}")
+    rep.info(f"self-loops: {stats.self_loops:,}")
+
+    if triangular:
+        side = f"{a} < {b}" if stats.lower == 0 else f"{a} > {b}"
+        rep.info(f"every non-loop edge has {side}: each undirected edge appears to be stored "
+                 f"once, so A is triangular rather than symmetric. That's common for edge "
+                 f"lists; add the reversed edges if your code expects both directions")
+        return
     n_diff = int(np.count_nonzero(stats.out_deg != stats.in_deg))
     if n_diff == 0 and stats.h_fwd == stats.h_rev:
-        rep.ok("matrix is symmetric (A == A.T, verified with a streaming 64-bit edge checksum)")
+        rep.ok(f"symmetric: every edge ({a}, {b}) has its reverse (verified with a streaming "
+               f"64-bit edge checksum)")
     elif n_diff:
-        rep.warn(f"matrix is NOT symmetric: {n_diff:,} nodes have in-degree != out-degree "
+        rep.warn(f"NOT symmetric: {n_diff:,} nodes have in-degree != out-degree "
                  f"(expected only if the graph is directed)")
     else:
-        rep.warn("matrix is NOT symmetric: degrees match but the edge sets differ "
+        rep.warn("NOT symmetric: degrees match but some edges lack their reverse "
                  "(expected only if the graph is directed)")
 
 
@@ -633,7 +735,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("embeddings", help="dense .npy matrix, one row per node")
-    ap.add_argument("adjacency", help="sparse .npz written by scipy.sparse.save_npz")
+    ap.add_argument("adjacency", help="sparse .npz: scipy.sparse.save_npz output or an edge list "
+                         "(src, dst, [weight], n)")
     ap.add_argument("--chunk-mb", type=float, default=16.0,
                     help="working chunk size in MB (default 16); peak memory is roughly 10x this")
     ap.add_argument("--no-dup-check", action="store_true",
