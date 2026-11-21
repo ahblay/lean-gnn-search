@@ -38,7 +38,8 @@ class LeanGNN(nn.Module):
             # call the LSTM
             # encoder transforms all current embeddings into messages
             # A times (...) aggregates and sums messages in each node into one vector
-            H, C = self.decoder(A @ self.encoder(H), (H, C))
+            # transpose the adjacency matrix to make sure we pass messages the right way
+            H, C = self.decoder(A.T @ self.encoder(H), (H, C))
 
         V = candidate.expand_as(H)
 
