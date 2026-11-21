@@ -43,7 +43,7 @@ def main() -> None:
     path = sys.argv[1]
 
     try:
-        W = load_npy_fp16(path)
+        W = read_embeddings(path)
     except Exception as e:
         print(f"Error: failed to load {path}: {e}")
         sys.exit(1)
