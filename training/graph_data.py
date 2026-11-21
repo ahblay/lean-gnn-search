@@ -1,130 +1,90 @@
-"""Load the dependency graph and Qwen embeddings, and build inputs for LeanGNN.forward().
+"""Load the dependency graph and Qwen embeddings, and print some stats.
 
 Conventions:
-- Nodes have global ids 0..N-1; node i is row i of embeddings.npy.
-- edge_index is a (2, E) int64 tensor; edge k is (src[k], dst[k]) = "src depends on dst".
-- A subgraph is a set of global ids `nodes` (length k), renumbered locally to 0..k-1.
+- Nodes have ids 0..N-1; node i is row i of embeddings.npy (and line i of names.json).
+- A[i, j] != 0 means "node i depends on node j" (src -> dst in graph_adjacency.npz).
 """
+
+import argparse
+import json
 
 import numpy as np
 import torch
 
 
-def load_graph(npz_path):
-    """Edge list from LeanGraphSearch's graph_adjacency.npz -> (edge_index, N)."""
+def load_adjacency(npz_path):
+    """graph_adjacency.npz (src, dst, weight, n) -> (N, N) sparse CSR tensor, float32.
+
+    CSR stores only the nonzero entries, row by row, so A @ X costs O(edges), not O(N^2).
+    Duplicate (src, dst) pairs are merged by summing their weights.
+    """
     z = np.load(npz_path)
-    edge_index = torch.stack([torch.from_numpy(z["src"]), torch.from_numpy(z["dst"])])  # (2, E) int64
     n = int(z["n"][0])
-    return edge_index, n
+    indices = torch.stack([torch.from_numpy(z["src"]), torch.from_numpy(z["dst"])])
+    values = torch.from_numpy(z["weight"].astype(np.float32))
+    A = torch.sparse_coo_tensor(indices, values, (n, n)).coalesce().to_sparse_csr()
+    return A, len(values)  # also return the raw edge count, to detect duplicates
 
 
 def load_embeddings(npy_path):
-    """(N, 4096) float16, memory-mapped: rows are read from disk only when indexed."""
-    return np.load(npy_path, mmap_mode="r")
+    """embeddings.npy -> (N, D) float16 tensor."""
+    X = np.load(npy_path)
+    if X.dtype != np.float16:
+        X = X.astype(np.float16)
+    return torch.from_numpy(X)
 
 
-def subgraph_inputs(X, edge_index, nodes, device):
-    """Build (A, E) for LeanGNN.forward on the subgraph made of `nodes`.
-
-    nodes: 1-D LongTensor of global ids, length k.
-    Returns:
-      A: (k, k) sparse; A[i, j] != 0 means local node i receives a message from j
-         (i hears from what it depends on). Rows are mean-normalised.
-      E: (k, 4096) float32 Qwen embeddings of the subgraph's nodes.
-    """
-    N, k = X.shape[0], len(nodes)
-
-    # global id -> local id (0..k-1); -1 for nodes outside the subgraph
-    local = torch.full((N,), -1, dtype=torch.long)
-    local[nodes] = torch.arange(k)
-
-    # keep edges with both ends in the subgraph, renumbered to local ids
-    src, dst = edge_index
-    keep = (local[src] >= 0) & (local[dst] >= 0)
-    rows, cols = local[src[keep]], local[dst[keep]]  # swap to send messages the other way
-
-    # mean aggregation: each row's weights sum to 1, so hubs don't blow up
-    deg = torch.bincount(rows, minlength=k).clamp(min=1)
-    vals = 1.0 / deg[rows].float()
-    A = torch.sparse_coo_tensor(torch.stack([rows, cols]), vals, (k, k)).coalesce().to(device)
-
-    E = torch.from_numpy(X[nodes.numpy()].astype(np.float32)).to(device)
-    return A, E
+def degree_stats(name, deg):
+    deg = deg.float()
+    print(f"  {name:10s} mean {deg.mean():.2f}  median {deg.median():.0f}  max {deg.max():.0f}  "
+          f"zero {(deg == 0).sum().item()}")
 
 
-def frontier_edges(edge_index, in_set):
-    """Edges leaving the subgraph: subgraph node s depends on outside node c.
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--graph", required=True, help="graph_adjacency.npz")
+    p.add_argument("--embeddings", required=True, help="embeddings.npy")
+    p.add_argument("--names", help="names.json (optional, to label the top nodes)")
+    p.add_argument("--top", type=int, default=5)
+    args = p.parse_args()
 
-    in_set: (N,) bool, True for nodes in the subgraph.
-    Returns (f_src, f_dst): global ids of each leaving edge's endpoints.
-    """
-    src, dst = edge_index
-    leaving = in_set[src] & ~in_set[dst]
-    return src[leaving], dst[leaving]
+    A, raw_edges = load_adjacency(args.graph)
+    X = load_embeddings(args.embeddings)
+    names = json.loads(open(args.names).read()) if args.names else None
+    N = A.shape[0]
+
+    print("graph")
+    print(f"  nodes {N:,}   edges {A._nnz():,}   duplicate edges merged {raw_edges - A._nnz():,}")
+    print(f"  density {A._nnz() / N**2:.2e}")
+
+    rows = torch.repeat_interleave(torch.arange(N), A.crow_indices().diff())
+    cols = A.col_indices()
+    vals = A.values()
+    print(f"  self-loops {(rows == cols).sum().item()}")
+    print(f"  weights: min {vals.min():.3g}  max {vals.max():.3g}  distinct {vals.unique().numel()}")
+
+    out_deg = A.crow_indices().diff()             # how many nodes each node depends on
+    in_deg = torch.bincount(cols, minlength=N)    # how many nodes depend on each node
+    print("degrees")
+    degree_stats("out (deps)", out_deg)
+    degree_stats("in (users)", in_deg)
+    print(f"  isolated nodes {((out_deg == 0) & (in_deg == 0)).sum().item()}")
+
+    label = (lambda i: names[i]) if names else (lambda i: f"node {i}")
+    print(f"most depended-on (top {args.top})")
+    for i in in_deg.topk(args.top).indices.tolist():
+        print(f"  {in_deg[i].item():>7,}  {label(i)}")
+
+    print("embeddings")
+    print(f"  shape {tuple(X.shape)}   dtype {X.dtype}   {X.numel() * X.element_size() / 2**30:.2f} GiB")
+    norms = X[:10000].float().norm(dim=1)
+    print(f"  norms (first 10k rows): min {norms.min():.4f}  max {norms.max():.4f}")
+
+    print("alignment")
+    print(f"  embedding rows == graph nodes: {X.shape[0] == N}")
+    if names is not None:
+        print(f"  names == graph nodes: {len(names) == N}")
 
 
-def candidate_inputs(X, c, device):
-    """(1, 4096) float32 embedding of candidate node c (global id), for LeanGNN.forward."""
-    return torch.from_numpy(X[int(c)].astype(np.float32)).to(device).unsqueeze(0)
-
-
-def candidate_labels(nodes, f_src, f_dst, c):
-    """(k,) float: 1 where subgraph node nodes[i] depends on candidate c, else 0."""
-    return torch.isin(nodes, f_src[f_dst == c]).float()
-
-
-# -----------------------------------------------------------------------------
-# Inference
-# -----------------------------------------------------------------------------
-@torch.no_grad()
-def propose_candidates(X, in_set, m, device, chunk=65536):
-    """Top-m nodes outside the subgraph by cosine similarity to the subgraph's mean
-    Qwen embedding (rows are unit-norm, so dot product = cosine). A cheap pre-filter:
-    scoring every outside node with LeanGNN would be one forward pass per node."""
-    nodes = in_set.nonzero().squeeze(1)
-    centroid = torch.from_numpy(X[nodes.numpy()].astype(np.float32)).mean(0).to(device)
-
-    N = X.shape[0]
-    sims = torch.empty(N)
-    for i in range(0, N, chunk):
-        block = torch.from_numpy(np.asarray(X[i:i + chunk], dtype=np.float32)).to(device)
-        sims[i:i + chunk] = (block @ centroid).cpu()
-    sims[in_set] = -float("inf")  # never propose nodes already in the subgraph
-    return sims.topk(min(m, int((~in_set).sum()))).indices
-
-
-@torch.no_grad()
-def infer_round(model, X, edge_index, in_set, candidates, device, threshold=0.5, max_new=None):
-    """One round of growth: score each candidate against the current subgraph and
-    add the ones the model thinks some subgraph node depends on.
-
-    candidates: 1-D LongTensor of global ids outside the subgraph (e.g. from propose_candidates).
-    A candidate's score is max_i P(subgraph node i depends on it).
-    Returns:
-      new_in_set: (N,) bool, in_set plus accepted candidates
-      accepted:   1-D LongTensor of accepted global ids, highest score first
-      edges:      list of predicted (s, c, prob) edges "s depends on c" into accepted nodes
-    """
-    model.eval()
-    nodes = in_set.nonzero().squeeze(1)
-    A, E = subgraph_inputs(X, edge_index, nodes, device)
-
-    scores, edges = [], []
-    for c in candidates.tolist():
-        p = torch.sigmoid(model(A, E, candidate_inputs(X, c, device)).squeeze(1)).cpu()  # (k,)
-        scores.append(p.max().item())
-        for i in (p >= threshold).nonzero().squeeze(1).tolist():
-            edges.append((nodes[i].item(), c, p[i].item()))
-    scores = torch.tensor(scores)
-
-    # accept candidates above threshold, best first, at most max_new of them
-    order = scores.argsort(descending=True)
-    keep = order[scores[order] >= threshold][:max_new]
-    accepted = candidates[keep]
-
-    accepted_set = set(accepted.tolist())
-    edges = [e for e in edges if e[1] in accepted_set]
-
-    new_in_set = in_set.clone()
-    new_in_set[accepted] = True
-    return new_in_set, accepted, edges
+if __name__ == "__main__":
+    main()
