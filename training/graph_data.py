@@ -71,3 +71,60 @@ def candidate_inputs(X, c, device):
 def candidate_labels(nodes, f_src, f_dst, c):
     """(k,) float: 1 where subgraph node nodes[i] depends on candidate c, else 0."""
     return torch.isin(nodes, f_src[f_dst == c]).float()
+
+
+# -----------------------------------------------------------------------------
+# Inference
+# -----------------------------------------------------------------------------
+@torch.no_grad()
+def propose_candidates(X, in_set, m, device, chunk=65536):
+    """Top-m nodes outside the subgraph by cosine similarity to the subgraph's mean
+    Qwen embedding (rows are unit-norm, so dot product = cosine). A cheap pre-filter:
+    scoring every outside node with LeanGNN would be one forward pass per node."""
+    nodes = in_set.nonzero().squeeze(1)
+    centroid = torch.from_numpy(X[nodes.numpy()].astype(np.float32)).mean(0).to(device)
+
+    N = X.shape[0]
+    sims = torch.empty(N)
+    for i in range(0, N, chunk):
+        block = torch.from_numpy(np.asarray(X[i:i + chunk], dtype=np.float32)).to(device)
+        sims[i:i + chunk] = (block @ centroid).cpu()
+    sims[in_set] = -float("inf")  # never propose nodes already in the subgraph
+    return sims.topk(min(m, int((~in_set).sum()))).indices
+
+
+@torch.no_grad()
+def infer_round(model, X, edge_index, in_set, candidates, device, threshold=0.5, max_new=None):
+    """One round of growth: score each candidate against the current subgraph and
+    add the ones the model thinks some subgraph node depends on.
+
+    candidates: 1-D LongTensor of global ids outside the subgraph (e.g. from propose_candidates).
+    A candidate's score is max_i P(subgraph node i depends on it).
+    Returns:
+      new_in_set: (N,) bool, in_set plus accepted candidates
+      accepted:   1-D LongTensor of accepted global ids, highest score first
+      edges:      list of predicted (s, c, prob) edges "s depends on c" into accepted nodes
+    """
+    model.eval()
+    nodes = in_set.nonzero().squeeze(1)
+    A, E = subgraph_inputs(X, edge_index, nodes, device)
+
+    scores, edges = [], []
+    for c in candidates.tolist():
+        p = torch.sigmoid(model(A, E, candidate_inputs(X, c, device)).squeeze(1)).cpu()  # (k,)
+        scores.append(p.max().item())
+        for i in (p >= threshold).nonzero().squeeze(1).tolist():
+            edges.append((nodes[i].item(), c, p[i].item()))
+    scores = torch.tensor(scores)
+
+    # accept candidates above threshold, best first, at most max_new of them
+    order = scores.argsort(descending=True)
+    keep = order[scores[order] >= threshold][:max_new]
+    accepted = candidates[keep]
+
+    accepted_set = set(accepted.tolist())
+    edges = [e for e in edges if e[1] in accepted_set]
+
+    new_in_set = in_set.clone()
+    new_in_set[accepted] = True
+    return new_in_set, accepted, edges
