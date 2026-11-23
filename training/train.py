@@ -89,7 +89,7 @@ def train(A, E):
 
         for i in idx:
 
-            myGNN.forward(submatrix_sparse_csr(A, kernelMask), E[kernelMask], E[i])
+            predictedEdges = myGNN.forward(submatrix_sparse_csr(A, kernelMask), E[kernelMask], E[i])
 
             kernelMask[i] = True
 
