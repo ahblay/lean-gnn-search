@@ -1,18 +1,20 @@
 import torch, torch.nn as nn
+from torch.utils.checkpoint import checkpoint
 
 
 
 class LeanGNN(nn.Module):
 
-    def __init__(self, embeddingDim, messageDim, rndsMsgPass, layersMLP, layersHead):
+    def __init__(self, embeddingDim, hiddenDimEnc, hiddenDimHead, messageDim, rndsMsgPass, layersMLP, layersHead, priorLogit = -5.0):
         super().__init__()
   
         # initial MLPs for dependency graph message passing
-        self.encoder = build_mlp(embeddingDim, messageDim, layersMLP)
+        self.encoder = build_mlp(embeddingDim, hiddenDimEnc, messageDim, layersMLP)
 
         # initialize head for scoring final embeddings and set initial weights to zero
-        self.head = build_mlp(4 * embeddingDim, 1, layersHead)
+        self.head = build_mlp(4 * embeddingDim, hiddenDimHead, 1, layersHead)
         nn.init.zeros_(self.head[-1].weight)
+        nn.init.constant_(self.head[-1].bias, priorLogit)
 
         # LSTM cell for updating declaration embeddings
         self.decoder = nn.LSTMCell(messageDim, embeddingDim)
@@ -45,11 +47,18 @@ class LeanGNN(nn.Module):
         return self.head(torch.cat([H, V, (H - V).abs(), H * V], dim=1))
     
    
-def build_mlp(in_dim, out_dim, n_layers):
+def build_mlp(in_dim, hidden_dim, out_dim, n_layers):
     args = []
-    for _ in range(n_layers):
-        args.append(nn.Linear(in_dim, in_dim))
+
+    args.append(nn.Linear(in_dim, hidden_dim))
+    args.append(nn.ReLU())
+
+    for _ in range(n_layers - 1):
+        args.append(nn.Linear(hidden_dim, hidden_dim))
         args.append(nn.ReLU())
-    args.append(nn.Linear(in_dim, out_dim))
+
+    args.append(nn.Linear(hidden_dim, out_dim))
+
     mlp = nn.Sequential(*args)
+
     return mlp

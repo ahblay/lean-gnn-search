@@ -1,11 +1,22 @@
 import torch, torch.nn as nn
 import numpy as np
 from infer import LeanGNN
+import os
+import torch.nn.functional as F
 
+
+
+LR = 1e-4 # learning rate
+CLIP = 1.0
+EPOCHS = 1
+POS_WEIGHT_CAP = 100.0
+CKPT_EVERY_STEPS = 500 # how often to save
 
 EMBEDDING_DIM = 4096
-MSG_DIM = 4096
-ROUNDS_MSG_PASSING = 20
+MSG_DIM = 1024
+HIDDEN_DIM_ENC = 1024
+HIDDEN_DIM_HEAD = 1024
+ROUNDS_MSG_PASSING = 5
 MLP_LAYERS = 1
 HEAD_LAYERS = 1
 
@@ -69,32 +80,98 @@ def submatrix_sparse_csr(A, mask):
     A_sub = torch.sparse_csr_tensor(new_crow, new_cols, vals[keep], size=(k, k))
     return A_sub, idx
 
-def train(A, E):
 
+def freshKernel(A):
+    return chooseCandidates(A, torch.zeros(A.shape[0], dtype=torch.bool, device=A.device))
+
+
+def buildLabels(A, i, kidx, n):
+    """1 for each kernel node that candidate i depends on, in the kernel's local indexing."""
+    crow, cols = A.crow_indices(), A.col_indices()
+    deps = cols[int(crow[i]):int(crow[i + 1])]
+    full = torch.zeros(n, device=A.device)
+    full[deps] = 1.0
+    return full[kidx]
+
+
+def closedSubset(A, maxNodes):
+    """Grow layer by layer until >= maxNodes. Closed under dependencies, so no edges are lost."""
+    mask = freshKernel(A)
+    while mask.sum().item() < maxNodes:
+        new = chooseCandidates(A, mask) & ~mask
+        if not new.any():
+            break
+        mask = mask | new
+    return submatrix_sparse_csr(A, mask)   # (A_sub, idx)
+
+
+def saveCheckpoint(path, model, opt, kernelMask, epoch, step):
+    torch.save({"model": model.state_dict(), "opt": opt.state_dict(),
+                "kernelMask": kernelMask.cpu(), "epoch": epoch, "step": step},
+               path + ".tmp")
+    os.replace(path + ".tmp", path)    # a job killed mid-write leaves the old file intact
+
+
+def loadCheckpoint(path, model, opt, device):
+    if not os.path.exists(path):
+        return None
+    s = torch.load(path, map_location=device)
+    model.load_state_dict(s["model"])
+    opt.load_state_dict(s["opt"])
+    return s["epoch"], s["step"], s["kernelMask"].to(device)
+
+def train(A, E, ckptPath="ckpt.pt"):
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    A, E = A.to(device), E.to(device)
     numNodes = A.shape[0]
-    crow = A.crow_indices()
 
-    kernelMask = chooseCandidates(A, torch.zeros(numNodes, dtype=torch.bool, device=crow.device))
+    model = LeanGNN(EMBEDDING_DIM, HIDDEN_DIM_ENC, HIDDEN_DIM_HEAD, MSG_DIM, ROUNDS_MSG_PASSING, MLP_LAYERS, HEAD_LAYERS).to(device)
+    model.train()
+    opt = torch.optim.AdamW(model.parameters(), lr=LR)
 
-    myGNN = LeanGNN(EMBEDDING_DIM, MSG_DIM, ROUNDS_MSG_PASSING, MLP_LAYERS, HEAD_LAYERS)
+    epoch, step, kernelMask = 0, 0, freshKernel(A)
 
-    # rounds of training is a function of numbers of nodes not in the kernel. Iteratively add a node and train on link prediction correctness
-    while kernelMask.sum().item() != numNodes:
+    resumed = loadCheckpoint(ckptPath, model, opt, device)
 
-        # return result of chooseCandidates will include the old mask and some more
-        # therefore the XOR gets us the 'some more'
-        candidatesMask = chooseCandidates(A, kernelMask) ^ kernelMask
+    if resumed is not None:
+        epoch, step, kernelMask = resumed
+        print(f"resumed: epoch {epoch}, step {step}, kernel {kernelMask.sum().item()}/{numNodes}")
 
-        idx = candidatesMask.nonzero(as_tuple=True)[0]
+    while epoch < EPOCHS:
 
-        for i in idx:
+        while not kernelMask.all():
 
-            predictedEdges = myGNN.forward(submatrix_sparse_csr(A, kernelMask), E[kernelMask], E[i])
+            candidatesMask = chooseCandidates(A, kernelMask) ^ kernelMask
+            
+            idx = candidatesMask.nonzero(as_tuple=True)[0]
 
-            kernelMask[i] = True
+            if idx.numel() == 0:    # self-loop or cycle: the rest can never become candidates
+                print(f"{(~kernelMask).sum().item()} nodes unreachable; ending epoch")
+                break
 
+            for i in idx.tolist():
+                A_sub, kidx = submatrix_sparse_csr(A, kernelMask)
+                logits = model(A_sub, E[kidx].float(), E[i].float()).squeeze(1)
+                labels = buildLabels(A, i, kidx, numNodes)
 
+                p = labels.sum().item()
+                pw = torch.tensor(min((len(labels) - p) / max(p, 1.0), POS_WEIGHT_CAP), device=device)
+                loss = F.binary_cross_entropy_with_logits(logits, labels, pos_weight=pw)
 
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), CLIP)
+                opt.step()
 
+                kernelMask[i] = True
+                step += 1
 
-        
+                if step % 50 == 0:
+                    print(f"epoch {epoch} step {step} kernel {len(kidx)} loss {loss.item():.4f}", flush=True)
+                if step % CKPT_EVERY_STEPS == 0:
+                    saveCheckpoint(ckptPath, model, opt, kernelMask, epoch, step)
+
+        epoch += 1
+        kernelMask = freshKernel(A)
+        saveCheckpoint(ckptPath, model, opt, kernelMask, epoch, step)
