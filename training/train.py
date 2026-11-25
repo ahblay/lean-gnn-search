@@ -143,7 +143,7 @@ def train(A, E, ckptPath="ckpt.pt"):
         while not kernelMask.all():
 
             candidatesMask = chooseCandidates(A, kernelMask) ^ kernelMask
-            
+
             idx = candidatesMask.nonzero(as_tuple=True)[0]
 
             if idx.numel() == 0:    # self-loop or cycle: the rest can never become candidates
@@ -175,3 +175,21 @@ def train(A, E, ckptPath="ckpt.pt"):
         epoch += 1
         kernelMask = freshKernel(A)
         saveCheckpoint(ckptPath, model, opt, kernelMask, epoch, step)
+
+
+if __name__ == "__main__":
+    import argparse
+    from graph_data import load_adjacency, load_embeddings
+    p = argparse.ArgumentParser()
+    p.add_argument("--graph", required=True)
+    p.add_argument("--embeddings", required=True)
+    p.add_argument("--ckpt", default="ckpt.pt")
+    p.add_argument("--maxNodes", type=int, default=0, help="train on a dependency-closed subset")
+    args = p.parse_args()
+
+    A, _ = load_adjacency(args.graph)
+    E = load_embeddings(args.embeddings)
+    if args.maxNodes:
+        A, keep = closedSubset(A, args.maxNodes)
+        E = E[keep]
+    train(A, E, args.ckpt)
