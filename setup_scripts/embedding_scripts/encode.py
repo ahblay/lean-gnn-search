@@ -29,7 +29,7 @@ def construct_lean_representation(record: dict[str, Any]) -> str:
 
     lean_parts: list[str] = []
     if record.get("name"):
-        lean_parts.append(".".join(record["name"]))
+        lean_parts.append(".".join(str(p) for p in record["name"]))
     if record.get("type"):
         lean_parts.append(record["type"])
     kind = record.get("kind") or ""
@@ -117,7 +117,7 @@ def main() -> None:
 
     print(f"shard {args.shard}/{args.num_shards}: rows [{start}, {end}), resuming at {done}")
     # saves list of names to cross-reference embedding indices
-    write_json_atomic(shard_dir / "names.json", [".".join(r["name"]) for r in records])
+    write_json_atomic(shard_dir / "names.json", [".".join(str(p) for p in r["name"]) for r in records])
 
     # bf16 + left padding on the cluster GPU; plain defaults locally
     if torch.cuda.is_available():
