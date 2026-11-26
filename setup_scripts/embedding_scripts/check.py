@@ -22,10 +22,14 @@ def main() -> None:
     if X.ndim != 2 or X.shape[0] != len(names):
         print("FAIL: row count != number of names"); ok = False
 
-    # 2. finite / non-zero  (cast to float32 for the arithmetic)
-    Xf = np.asarray(X, dtype=np.float32)
-    bad = ~np.isfinite(Xf).all(axis=1)
-    norms = np.linalg.norm(Xf, axis=1)
+    # 2. finite / non-zero  (float32 in chunks, so the whole matrix is never copied)
+    CHUNK = 50_000
+    bad = np.zeros(len(X), dtype=bool)
+    norms = np.zeros(len(X), dtype=np.float32)
+    for s in range(0, len(X), CHUNK):
+        Xc = np.asarray(X[s : s + CHUNK], dtype=np.float32)
+        bad[s : s + CHUNK] = ~np.isfinite(Xc).all(axis=1)
+        norms[s : s + CHUNK] = np.linalg.norm(Xc, axis=1)
     zero = norms == 0
     print(f"non-finite rows {bad.sum()}, all-zero rows {zero.sum()}")
     if bad.any() or zero.any():
@@ -56,7 +60,9 @@ def main() -> None:
     for q in queries:
         if q not in index:
             print(f"\n{q}: not found"); continue
-        sims = Xf @ Xf[index[q]]
+        v = np.asarray(X[index[q]], dtype=np.float32)
+        sims = np.concatenate([np.asarray(X[s : s + CHUNK], dtype=np.float32) @ v
+                               for s in range(0, len(X), CHUNK)])
         top = np.argsort(-sims)[1 : args.k + 1]  # [0] is the query itself
         print(f"\n{q}")
         for j in top:
