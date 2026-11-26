@@ -43,29 +43,34 @@ git clone --recurse-submodules <repo-url> lean-gnn-search && cd lean-gnn-search
 mkdir -p logs setup_scripts/logs            # Slurm will not create log directories itself
 ```
 
-**Environment files.** Copy each example and fill it in. All three are untracked by git.
+**Environment files.** Copy each example and fill it in; `ls -a` shows these hidden files. All three are untracked by git. To keep everything inside the clone, put every path under `$WORK/outputs/` (ignored by git), and in `training/.env` set `RUN_DIR=$WORK/outputs/runs/$RUN_NAME` and `FINAL_DIR=$RUN_DIR`. Always run `sbatch` from the repo root, or Slurm writes logs to the directory you submitted from.
 
 | File | Used by | Key variables |
 |---|---|---|
-| `setup_scripts/.env` | extract, filter, build_graphs | `VENV` (LeanGraphSearch venv), `EMB_DIR`, `DECLS`, `FILTERED`, `GRAPH_DIR` |
+| `setup_scripts/.env` | extract, filter, build_graphs | `VENV`, `EMB_DIR`, `DECLS`, `FILTERED`, `GRAPH_DIR` |
 | `setup_scripts/embedding_scripts/.env` | embedding scripts | `VENV`, `MODEL_DIR`, `DATA`, `OUT_DIR` |
 | `training/.env` | `train.sbatch` | `VENV`, `GRAPH_DIR`, `EMB_DIR`, `RUN_NAME`, `RUN_DIR`, `FINAL_DIR` |
 
 `EMB_DIR` (setup + training) should be the same directory as `OUT_DIR` (embeddings), and `DECLS` the same file as `DATA`.
 
-**Virtual environments.** There are two:
-1. **Embedding and training venv.** Created by `bash setup_scripts/embedding_scripts/setup_env.sh`. Training also needs scipy:
+**Virtual environment.** One venv is used for everything: embeddings, filtering, the graph build and training.
+
+1. Create it with `bash setup_scripts/embedding_scripts/setup_env.sh`.
+2. Add the packages the graph build and training need:
    ```bash
-   module load StdEnv/2023 python/3.11 && source $VENV/bin/activate
-   pip install --no-index scipy
+   module load StdEnv/2023 python/3.11          # load the module BEFORE activating
+   set -a; source setup_scripts/embedding_scripts/.env; set +a
+   source $VENV/bin/activate
+   which python                                 # must point into $VENV
+   pip install --no-index scipy pydantic openai
+   python -c "import sys; sys.path.insert(0,'LeanGraphSearch/src'); from leansearchv2.graph.artifact import build_graph_artifact; print('ok')"
    ```
-2. **LeanGraphSearch venv.** Used by `extract.sh` and `build_graphs.sh`; it needs LeanGraphSearch's requirements, because importing its graph module imports httpx/openai. Use the same path as `VENV` in `setup_scripts/.env`. If this venv already exists from the collaborator's setup, reuse it.
-   ```bash
-   module load StdEnv/2023 python/3.11
-   virtualenv --no-download $VENV && source $VENV/bin/activate
-   pip install --no-index --upgrade pip
-   pip install -r LeanGraphSearch/requirements.txt   # some packages may need PyPI (login nodes have internet)
-   ```
+3. Set `VENV` to the same path in all three `.env` files.
+
+Notes:
+- **Don't install `LeanGraphSearch/requirements.txt`.** It pins torch 2.6 and transformers 4.57, which would break the embedding versions. It also wants GPU search packages (cupy, cuvs) that aren't available on the cluster. The graph builder only imports numpy, scipy, pyyaml, pydantic, httpx and openai.
+- **Load variables into your shell before using them.** The `.env` files are only loaded inside scripts. In an interactive shell, run `set -a; source <file>; set +a` before using `$VENV` and the other variables.
+- **If `which python` shows the system Python** even though the prompt says `(main)`, a later `module load` has overridden the venv. Activate it again.
 
 Compute nodes have no internet access, so download everything on the login node.
 

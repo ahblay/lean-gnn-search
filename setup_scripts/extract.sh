@@ -13,7 +13,9 @@ REPO_ROOT="${REPO_ROOT:-${SLURM_SUBMIT_DIR:-$(pwd)}}"
 set -a; source "$REPO_ROOT/setup_scripts/.env"; set +a
 LGS_DIR="${LGS_DIR:-$REPO_ROOT/LeanGraphSearch}"
 set +u; module load StdEnv/2023 python/3.11; source "$VENV/bin/activate"; set -u
-source ~/.elan/env
+export ELAN_HOME="${ELAN_HOME:-$HOME/.elan}"   # set in setup_scripts/.env to keep Lean inside the clone
+source "$ELAN_HOME/env"
+export XDG_CACHE_HOME="${XDG_CACHE_HOME_LEAN:-${XDG_CACHE_HOME:-$HOME/.cache}}"
 cd "$LGS_DIR"
 
 python -m leansearchv2.corpus.jixia_extract \

@@ -16,11 +16,8 @@
 
 set -euo pipefail
 cd "$SLURM_SUBMIT_DIR"
-OVERRIDE_RUN_NAME="${RUN_NAME:-}"
+# training/.env should use RUN_NAME=${RUN_NAME:-...}, so `RUN_NAME=x sbatch ...` picks the run directory
 set -a; source training/.env; set +a
-if [ -n "$OVERRIDE_RUN_NAME" ]; then
-  RUN_NAME=$OVERRIDE_RUN_NAME; RUN_DIR=$SCRATCH/lean-gnn/$RUN_NAME; FINAL_DIR=$WORK/runs/$RUN_NAME
-fi
 set +u; module load StdEnv/2023 python/3.11; source "$VENV/bin/activate"; set -u
 export PYTHONUNBUFFERED=1
 
