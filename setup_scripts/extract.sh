@@ -1,19 +1,25 @@
 #!/bin/bash
-#SBATCH --account=aip-kacsmar
-#SBATCH --time=00:10:00
-#SBATCH --cpus-per-task=4
+#SBATCH --job-name=jixia-extract
+#SBATCH --time=12:00:00
+#SBATCH --cpus-per-task=16
 #SBATCH --mem=64G
-#SBATCH --output=extract-%j.out
+#SBATCH --output=logs/extract-%j.out
+# Runs jixia over Mathlib and merges the result into data/corpus/merged/mathlib_declarations.jsonl.
+# Submit from the repo root:  mkdir -p logs && sbatch --account=$ACCOUNT setup_scripts/extract.sh
+# The time limit is a guess; adjust once a run has been timed.
 
-module load python/3.11
-source $VENV/bin/activate
+set -euo pipefail
+REPO_ROOT="${REPO_ROOT:-${SLURM_SUBMIT_DIR:-$(pwd)}}"
+set -a; source "$REPO_ROOT/setup_scripts/.env"; set +a
+LGS_DIR="${LGS_DIR:-$REPO_ROOT/LeanGraphSearch}"
+set +u; module load StdEnv/2023 python/3.11; source "$VENV/bin/activate"; set -u
 source ~/.elan/env
-cd ~/projects/aip-kacsmar/sefeldma/leanGNNsearch/lean-gnn-search/LeanGraphSearch
+cd "$LGS_DIR"
 
 python -m leansearchv2.corpus.jixia_extract \
   --mathlib-dir "$PWD/external/Mathlib4" \
   --workdir "$PWD/data/corpus" \
   --jixia-bin "$PWD/external/jixia/.lake/build/bin/jixia" \
-  --workers $SLURM_CPUS_PER_TASK
+  --workers "${SLURM_CPUS_PER_TASK:-4}"
 
 python -m leansearchv2.corpus.merge_to_jsonl --workdir "$PWD/data/corpus"

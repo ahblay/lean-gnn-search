@@ -33,11 +33,16 @@ except ImportError:
 
 
 def norm(name) -> str | None:
-    """Normalize a Lean name to a dotted string (accepts list or string)."""
+    """Normalize a Lean name to a dotted string (accepts list or string).
+
+    Name parts can be numbers (private declarations look like
+    ['_private', 'Mathlib', ..., 0, ...]); they are cast with str(), exactly as
+    encode.py and LeanGraphSearch's declaration_name() do.
+    """
     if isinstance(name, list):
-        if not name or any(not isinstance(p, str) for p in name):
+        if not name:
             return None
-        return ".".join(name)
+        return ".".join(str(p) for p in name)
     if isinstance(name, str):
         return name
     return None
@@ -52,6 +57,9 @@ def main() -> int:
                     help="Optional: keep only these fields in each output record.")
     ap.add_argument("--missing-out", default=None,
                     help="Optional: write names not found in the JSONL to this file.")
+    ap.add_argument("--allow-missing", action="store_true",
+                    help="Do not fail when names are missing or duplicated. The output then "
+                         "no longer lines up row for row with names.json.")
     args = ap.parse_args()
 
     # --- Load the target order -------------------------------------------
@@ -60,26 +68,32 @@ def main() -> int:
         raw_names = loads(f.read())
     order: list[str] = []
     pos: dict[str, int] = {}
+    n_dup_names = 0
     for n in raw_names:
         key = norm(n)
         if key is None or key in pos:
+            n_dup_names += 1
             continue
         pos[key] = len(order)
         order.append(key)
     del raw_names
-    print(f"names.json: {len(order):,} unique names ({time.time()-t0:.0f}s)", file=sys.stderr)
+    print(f"names.json: {len(order):,} unique names, {n_dup_names:,} duplicate/invalid "
+          f"({time.time()-t0:.0f}s)", file=sys.stderr)
 
     # --- Pass 1: find byte offsets ----------------------------------------
     t0 = time.time()
     offsets: list[tuple[int, int] | None] = [None] * len(order)
-    n_lines = n_dupes = 0
+    n_lines = n_dupes = n_numeric = 0
     with open(args.decls, "rb") as f:
         off = 0
         for line in f:
             length = len(line)
             n_lines += 1
             if line.strip():
-                key = norm(loads(line).get("name"))
+                raw = loads(line).get("name")
+                if isinstance(raw, list) and any(not isinstance(p, str) for p in raw):
+                    n_numeric += 1
+                key = norm(raw)
                 i = pos.get(key) if key is not None else None
                 if i is not None:
                     if offsets[i] is None:
@@ -91,7 +105,8 @@ def main() -> int:
                 print(f"  pass 1: {n_lines:,} lines, {off/1e9:.1f} GB", file=sys.stderr)
     found = sum(o is not None for o in offsets)
     print(f"pass 1 done: {n_lines:,} lines, {found:,}/{len(order):,} names found, "
-          f"{n_dupes:,} duplicate rows skipped ({time.time()-t0:.0f}s)", file=sys.stderr)
+          f"{n_dupes:,} duplicate rows skipped, {n_numeric:,} names with numeric parts "
+          f"({time.time()-t0:.0f}s)", file=sys.stderr)
 
     # --- Pass 2: copy lines in names.json order --------------------------
     t0 = time.time()
@@ -121,6 +136,11 @@ def main() -> int:
         if args.missing_out:
             with open(args.missing_out, "w", encoding="utf-8") as f:
                 f.write("\n".join(missing) + "\n")
+    if (missing or n_dup_names) and not args.allow_missing:
+        print(f"FAIL: {len(missing):,} missing and {n_dup_names:,} duplicate/invalid names; the "
+              f"output does not line up with names.json (pass --allow-missing to ignore)",
+              file=sys.stderr)
+        return 1
     return 0
 
 
