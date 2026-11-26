@@ -46,8 +46,12 @@ if [ "$CODE" -eq 75 ]; then
   scontrol requeue "$SLURM_JOB_ID"
 elif [ "$CODE" -eq 0 ] && [ -f "$RUN_DIR/DONE" ]; then
   mkdir -p "$FINAL_DIR"
-  cp "$RUN_DIR"/ckpt*.pt "$RUN_DIR"/metrics.csv "$RUN_DIR"/heldout.json "$RUN_DIR"/jobs.txt "$FINAL_DIR"/
-  echo "$(date) finished; copied results to $FINAL_DIR"
+  if [ "$(cd "$RUN_DIR" && pwd -P)" = "$(cd "$FINAL_DIR" && pwd -P)" ]; then
+    echo "$(date) finished; results are in $RUN_DIR"
+  else
+    cp "$RUN_DIR"/ckpt*.pt "$RUN_DIR"/metrics.csv "$RUN_DIR"/heldout.json "$RUN_DIR"/jobs.txt "$FINAL_DIR"/
+    echo "$(date) finished; copied results to $FINAL_DIR"
+  fi
 else
   echo "$(date) train.py exited with code $CODE"
   exit "$CODE"
