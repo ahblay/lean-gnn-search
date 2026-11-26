@@ -17,6 +17,7 @@ export ELAN_HOME="${ELAN_HOME:-$HOME/.elan}"   # set in setup_scripts/.env to ke
 source "$ELAN_HOME/env"
 export XDG_CACHE_HOME="${XDG_CACHE_HOME_LEAN:-${XDG_CACHE_HOME:-$HOME/.cache}}"
 cd "$LGS_DIR"
+export PYTHONPATH="$LGS_DIR/src${PYTHONPATH:+:$PYTHONPATH}"   # leansearchv2 is not pip-installed
 
 python -m leansearchv2.corpus.jixia_extract \
   --mathlib-dir "$PWD/external/Mathlib4" \
