@@ -146,7 +146,7 @@ def build_schedule(g: GraphData, query_module_prefix: str | None = None, log=pri
     # contract each helper group to one node, then condense cycles
     group_ids, gid = np.unique(owner, return_inverse=True)   # gid[i] = group index of node i
     Dc = D.tocoo()
-    Cg = sp.csr_matrix((np.ones(Dc.nnz, dtype=np.int8), (gid[Dc.row], gid[Dc.col])),
+    Cg = sp.csr_matrix((np.ones(Dc.nnz, dtype=np.int32), (gid[Dc.row], gid[Dc.col])),
                        shape=(len(group_ids), len(group_ids)))
     Cg.setdiag(0)
     Cg.eliminate_zeros()
@@ -154,7 +154,7 @@ def build_schedule(g: GraphData, query_module_prefix: str | None = None, log=pri
     unit_of = comp[gid]                                       # unit id per node
 
     # condensed DAG between units, and levels
-    Cu = sp.csr_matrix((np.ones(Dc.nnz, dtype=np.int8), (unit_of[Dc.row], unit_of[Dc.col])),
+    Cu = sp.csr_matrix((np.ones(Dc.nnz, dtype=np.int32), (unit_of[Dc.row], unit_of[Dc.col])),
                        shape=(n_comp, n_comp))
     Cu.setdiag(0)
     Cu.eliminate_zeros()
