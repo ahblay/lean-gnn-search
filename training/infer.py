@@ -13,6 +13,7 @@ from functools import partial
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from graph_data import RELATIONS
@@ -51,9 +52,17 @@ class LeanGNN(nn.Module):
         nn.init.zeros_(self.head[-1].bias)
 
     def _round(self, H, C, mats):
-        msg = torch.zeros_like(H)
-        for r in self.relations:
-            msg = msg + self.rel[r](_spmm(mats[r], H).to(H.dtype))
+        n, d = H.shape
+        Hf = H.float()  # one fp32 copy shared by all relations
+        # per-relation neighbour averages side by side, so a single GEMM applies every W_r
+        buf = torch.empty(n, len(self.relations) * d, dtype=H.dtype, device=H.device)
+        for i, r in enumerate(self.relations):
+            buf[:, i * d:(i + 1) * d] = _spmm(mats[r], Hf)
+        if self.relations:
+            W = torch.cat([self.rel[r].weight for r in self.relations], dim=1)  # (dim, R*dim)
+            msg = F.linear(buf, W)
+        else:
+            msg = torch.zeros_like(H)
         H, C = self.cell(msg, (H, C))
         return H, C
 

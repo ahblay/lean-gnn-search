@@ -107,28 +107,125 @@ def check_alignment(a: list[str], b: list[str], a_label: str = "graph", b_label:
 
 # ---------------------------------------------------------------------------- prefix graph
 
-class _PermutedCSR:
-    """One relation matrix in position space (rows/cols renumbered by the epoch order), on device."""
+# How a relation's edges are weighted. All schemes depend only on a node's own neighbour count in
+# the current prefix, so they never use information about declarations that are not yet in K.
+#   mean : 1 / deg        (average of the neighbours)
+#   sum  : 1              (sum of the neighbours)
+#   sqrt : 1 / sqrt(deg)  (in between)
+EDGE_WEIGHTS = ("mean", "sum", "sqrt")
 
-    def __init__(self, A: sp.csr_matrix, device: torch.device):
+
+def parse_edge_weights(spec: str | None) -> dict[str, str]:
+    """'mean' -> every relation uses mean. 'sum' likewise. 'type_rev=sum,value_rev=sqrt' overrides
+    single relations on top of mean. A bare scheme resets all relations, so put it first:
+    'sqrt,type_rev=sum' = sqrt everywhere except type_rev."""
+    out = {r: "mean" for r in RELATIONS}
+    for tok in filter(None, (t.strip() for t in (spec or "").split(","))):
+        if "=" in tok:
+            r, k = (x.strip() for x in tok.split("=", 1))
+            if r not in RELATIONS:
+                raise ValueError(f"unknown relation {r!r} in edge weights {spec!r}")
+            if k not in EDGE_WEIGHTS:
+                raise ValueError(f"unknown edge weight {k!r}; choose from {EDGE_WEIGHTS}")
+            out[r] = k
+        else:
+            if tok not in EDGE_WEIGHTS:
+                raise ValueError(f"unknown edge weight {tok!r}; choose from {EDGE_WEIGHTS}")
+            out = {r: tok for r in RELATIONS}
+    return out
+
+
+def _scalar_weight(kind: str, deg: int) -> float:
+    return {"mean": 1.0 / deg, "sum": 1.0, "sqrt": deg ** -0.5}[kind]
+
+
+def _edge_weights(kind: str, deg_per_edge: torch.Tensor) -> torch.Tensor:
+    """Weight of every edge, given the neighbour count of the edge's row."""
+    d = deg_per_edge.clamp(min=1).float()
+    if kind == "mean":
+        return 1.0 / d
+    if kind == "sum":
+        return torch.ones_like(d)
+    if kind == "sqrt":
+        return d.rsqrt()
+    raise ValueError(kind)
+
+
+def _row_max_col(A: sp.csr_matrix) -> np.ndarray:
+    """Largest column index in each row (-1 for empty rows). Needs sorted indices."""
+    last = A.indptr[1:] - 1
+    out = np.full(A.shape[0], -1, dtype=np.int64)
+    nz = A.indptr[1:] > A.indptr[:-1]
+    out[nz] = A.indices[last[nz]]
+    return out
+
+
+class _FwdCSR:
+    """A forward relation (row = referencing node) in position space, on device.
+
+    Every row of a node already in K only points into K (the schedule guarantees it), so the
+    matrix of K never changes during an epoch: its edge weights are computed once here, and a
+    query just takes a row prefix (a view, no copy). Only the candidate's own row is built per query.
+    """
+
+    def __init__(self, A: sp.csr_matrix, device: torch.device, kind: str):
         A = A.tocsr()
         A.sort_indices()
-        self.crow = torch.from_numpy(A.indptr.astype(np.int64)).to(device)
+        self.kind = kind
+        self._indptr = A.indptr.astype(np.int64)    # host copies: no GPU sync to find slice bounds
+        self._indices = A.indices.astype(np.int64)
+        self.crow = torch.from_numpy(self._indptr).to(device)
+        self.col = torch.from_numpy(self._indices).to(device)
+        deg = self.crow.diff()
+        row = torch.repeat_interleave(torch.arange(A.shape[0], device=device), deg)
+        self.w = _edge_weights(kind, deg[row])      # full-row degrees = K-row degrees
+
+    def matrix(self, t: int, candidate_row: bool) -> torch.Tensor:
+        """(t+1, t+1) CSR over K plus the candidate at position t. With candidate_row the candidate's
+        row keeps its entries with col < t (its typeRefs into K); otherwise that row is empty."""
+        n = t + 1
+        end = int(self._indptr[t])
+        crow = self.crow[: t + 1]
+        if not candidate_row:
+            return torch.sparse_csr_tensor(torch.cat([crow, crow[t:t + 1]]), self.col[:end],
+                                           self.w[:end], size=(n, n))
+        a, b = end, int(self._indptr[t + 1])
+        k = int(np.searchsorted(self._indices[a:b], t))   # row entries are sorted: col < t is a prefix
+        if k == 0:
+            return torch.sparse_csr_tensor(torch.cat([crow, crow[t:t + 1]]), self.col[:end],
+                                           self.w[:end], size=(n, n))
+        cw = self.w.new_full((k,), _scalar_weight(self.kind, k))
+        return torch.sparse_csr_tensor(
+            torch.cat([crow, crow.new_full((1,), end + k)]),
+            torch.cat([self.col[:end], self.col[a:a + k]]),
+            torch.cat([self.w[:end], cw]), size=(n, n))
+
+
+class _RevCSR:
+    """A reverse relation (row = referenced node, entries = its users) in position space, on device.
+
+    Which users count depends on the prefix, so the weights are computed per query."""
+
+    def __init__(self, A: sp.csr_matrix, device: torch.device, kind: str):
+        A = A.tocsr()
+        A.sort_indices()
+        self.kind = kind
+        self._indptr = A.indptr.astype(np.int64)
+        self.crow = torch.from_numpy(self._indptr).to(device)
         self.col = torch.from_numpy(A.indices.astype(np.int64)).to(device)
         self.row = torch.repeat_interleave(
             torch.arange(A.shape[0], device=device), self.crow.diff())
 
     def prefix(self, n_rows: int, col_limit: int, n: int) -> torch.Tensor:
-        """Rows [0, n_rows) keeping only entries with col < col_limit, as an (n, n) CSR whose
-        rows are normalised to mean (each row sums to 1, or 0 if empty)."""
-        end = int(self.crow[n_rows])
+        """Rows [0, n_rows) keeping only entries with col < col_limit, as an (n, n) CSR, weighted
+        by the row's remaining neighbour count."""
+        end = int(self._indptr[n_rows])
         col, row = self.col[:end], self.row[:end]
         keep = col < col_limit
         col, row = col[keep], row[keep]
         counts = torch.bincount(row, minlength=n)
         crow = torch.cat([counts.new_zeros(1), counts.cumsum(0)])
-        vals = (1.0 / counts.clamp(min=1).float())[row]
-        return torch.sparse_csr_tensor(crow, col, vals, size=(n, n))
+        return torch.sparse_csr_tensor(crow, col, _edge_weights(self.kind, counts[row]), size=(n, n))
 
 
 class PrefixGraph:
@@ -136,30 +233,49 @@ class PrefixGraph:
 
     order[p] = node at position p. At a query at position t, K = positions [0, t) and the
     candidate c sits at position t. Every node in K references only nodes in K (the schedule
-    guarantees this), so K's relation matrices are row prefixes of the permuted matrices.
-    The candidate keeps only its typeRef edges into K; it has no valueRef edges.
+    guarantees this; check_closed verifies it), so K's relation matrices are row prefixes of the
+    permuted matrices. The candidate keeps only its typeRef edges into K; it has no valueRef edges.
+
+    edge_weights: a string for parse_edge_weights, or a {relation: scheme} dict (default: mean).
     """
 
-    def __init__(self, g: GraphData, E: np.ndarray, order: np.ndarray, device: torch.device):
+    def __init__(self, g: GraphData, E: np.ndarray, order: np.ndarray, device: torch.device,
+                 edge_weights: str | dict | None = None):
         self.order = np.asarray(order, dtype=np.int64)
+        kinds = edge_weights if isinstance(edge_weights, dict) else parse_edge_weights(edge_weights)
         AT = g.A_type[self.order][:, self.order].tocsr()
         AV = g.A_value[self.order][:, self.order].tocsr()
-        self.fwd_type = _PermutedCSR(AT, device)
-        self.rev_type = _PermutedCSR(AT.T.tocsr(), device)
-        self.fwd_value = _PermutedCSR(AV, device)
-        self.rev_value = _PermutedCSR(AV.T.tocsr(), device)
+        AT.sort_indices()
+        AV.sort_indices()
+        self._max_col = {"type": _row_max_col(AT), "value": _row_max_col(AV)}
+        self.fwd_type = _FwdCSR(AT, device, kinds["type_fwd"])
+        self.rev_type = _RevCSR(AT.T.tocsr(), device, kinds["type_rev"])
+        self.fwd_value = _FwdCSR(AV, device, kinds["value_fwd"])
+        self.rev_value = _RevCSR(AV.T.tocsr(), device, kinds["value_rev"])
         self.E = torch.from_numpy(np.ascontiguousarray(E[self.order])).to(device)  # fp16
 
+    def check_closed(self, unit_len: np.ndarray) -> None:
+        """Fail unless every node only references nodes of its own unit or earlier ones. The fast
+        forward matrices rely on this; a violation would otherwise give out-of-range columns."""
+        starts = np.flatnonzero(unit_len)
+        lens = unit_len[starts]
+        unit_end = np.repeat(starts + lens, lens)
+        for name, mc in self._max_col.items():
+            bad = np.flatnonzero(mc >= unit_end)
+            if len(bad):
+                raise SystemExit(f"{name} graph: {len(bad)} nodes reference a node outside their unit or "
+                                 f"earlier units (first at position {int(bad[0])}); the schedule is wrong")
+
     def mats(self, t: int, relations: tuple[str, ...]) -> dict[str, torch.Tensor]:
-        """Mean-normalised relation matrices over positions [0, t] (K plus the candidate at t)."""
+        """Weighted relation matrices over positions [0, t] (K plus the candidate at t)."""
         n = t + 1
         out = {}
         if "type_fwd" in relations:   # K rows + the candidate's typeRefs into K
-            out["type_fwd"] = self.fwd_type.prefix(n, t, n)
+            out["type_fwd"] = self.fwd_type.matrix(t, candidate_row=True)
         if "type_rev" in relations:   # K nodes hear from K users and from the candidate
             out["type_rev"] = self.rev_type.prefix(n, n, n)
         if "value_fwd" in relations:  # K rows only; the candidate's value row is empty
-            out["value_fwd"] = self.fwd_value.prefix(t, t, n)
+            out["value_fwd"] = self.fwd_value.matrix(t, candidate_row=False)
         if "value_rev" in relations:  # K users only; never the candidate
             out["value_rev"] = self.rev_value.prefix(n, t, n)
         return out

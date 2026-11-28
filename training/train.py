@@ -33,7 +33,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from graph_data import RELATIONS, PrefixGraph, check_alignment, load_embeddings, load_graph_dir
+from graph_data import (RELATIONS, PrefixGraph, check_alignment, load_embeddings, load_graph_dir,
+                        parse_edge_weights)
 from infer import LeanGNN
 from labels import LabelBuilder
 from schedule import build_schedule, closed_subset, heldout_queries
@@ -43,7 +44,8 @@ KS = (1, 10, 100)
 ALL_KS = (10, 100)
 # arguments that change results; a resumed run must use the same values
 RESULT_ARGS = ("rounds", "dim", "head_hidden", "head_layers", "relations", "targets", "seed",
-               "heldout_frac", "maxNodes", "query_module_prefix", "lr", "clip", "no_amp")
+               "heldout_frac", "maxNodes", "query_module_prefix", "lr", "clip", "no_amp", "edge_weight")
+RESULT_DEFAULTS = {"edge_weight": "mean"}  # value assumed for checkpoints saved before the argument existed
 
 
 def metric_columns(prefix: str) -> list[str]:
@@ -88,6 +90,9 @@ def parse_args():
     p.add_argument("--head-layers", type=int, default=1)
     p.add_argument("--relations", default=",".join(RELATIONS),
                    help=f"comma-separated subset of {','.join(RELATIONS)}; empty string for none")
+    p.add_argument("--edge-weight", default="mean",
+                   help="edge weighting: mean|sum|sqrt for all relations, or per relation, "
+                        "e.g. 'type_rev=sum,value_rev=sqrt' (a bare scheme first resets all)")
     p.add_argument("--targets", choices=("theorems", "all"), default="theorems")
     p.add_argument("--query-module-prefix", default=None, help="only theorems in modules starting with this are queries")
     p.add_argument("--lr", type=float, default=1e-4)
@@ -104,6 +109,10 @@ def parse_args():
     p.add_argument("--stop-after-steps", type=int, default=0, help="debug: save and exit 75 after this many steps")
     args = p.parse_args()
     args.relations = tuple(r for r in args.relations.split(",") if r)
+    try:
+        parse_edge_weights(args.edge_weight)
+    except ValueError as e:
+        p.error(str(e))
     return args
 
 
@@ -163,7 +172,8 @@ def main():
         s = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         if s["fingerprint"] != fingerprint:
             raise SystemExit(f"{ckpt_path} was made on different data: {s['fingerprint']} vs {fingerprint}")
-        diff = {k: (s["args"][k], getattr(args, k)) for k in RESULT_ARGS if s["args"].get(k) != getattr(args, k)}
+        saved = lambda k: s["args"].get(k, RESULT_DEFAULTS.get(k))  # noqa: E731
+        diff = {k: (saved(k), getattr(args, k)) for k in RESULT_ARGS if saved(k) != getattr(args, k)}
         if diff:
             raise SystemExit(f"{ckpt_path} was made with different settings (saved, now): {diff}")
         model.load_state_dict(s["model"])
@@ -207,7 +217,8 @@ def main():
             if not np.array_equal(saved_order, order):
                 raise SystemExit("epoch order differs from the checkpoint's; was the schedule code changed?")
             saved_order = None
-        pg = PrefixGraph(g, E, order, device)
+        pg = PrefixGraph(g, E, order, device, args.edge_weight)
+        pg.check_closed(unit_len)
         pos_of = np.empty(g.N, dtype=np.int64)
         pos_of[order] = np.arange(g.N)
         target_pos = np.flatnonzero(labeler.is_target[order])            # scored positions, sorted
