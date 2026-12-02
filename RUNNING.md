@@ -17,6 +17,7 @@ These are the steps for running everything, from Mathlib declarations to a train
 | 6 | Timing runs | GPU job | `training/train.sbatch --maxNodes …` | seconds per query, memory |
 | 7 | Full training | GPU job (requeues itself) | `training/train.sbatch` | `metrics.csv`, checkpoints |
 | 8 | Read the results | anywhere | pandas | numbers to report |
+| 9 | MathlibMPR benchmark | CPU job + 2 GPU jobs | `setup_scripts/mpr_*`, `training/eval_mpr.sbatch` | `outputs/mpr/results/summary.md` |
 
 If you already have a JSONL **and embeddings made from that exact JSONL**, skip steps 2–3 and start at step 4. Embeddings from a different extraction (another Mathlib version, or another run of jixia) don't line up row for row, and step 4 will fail.
 
@@ -317,6 +318,34 @@ print(df.groupby("K_bucket", observed=True)[["r10", "cos_r10"]].mean())
 **Reporting:**
 - Quote held-out metrics next to the cosine baseline on the same queries.
 - Within one epoch, the queries the model sees early are scored against a smaller pool, so raw training curves are biased upwards early on. Compare by `pos` bucket.
+
+## 9. MathlibMPR benchmark (LeanGraphSearch)
+
+This scores trained checkpoints on LeanGraphSearch's MathlibMPR: 69 theorems from recent Mathlib PRs, each with the premises its real proof used. The metric is LeanGraphSearch's own (group Recall@k and Covered@k, k = 5…50). Each problem is queried against the **whole** library, with the Qwen-cosine baseline on the same candidates.
+
+- Most benchmark theorems aren't in our pinned Mathlib. Any that are get removed from K, along with their helpers and everything that depends on them. The summary also reports the "not in snapshot" subset separately.
+- 21 statement files define new declarations before the main theorem, from the same PR. These are added to K with their own edges, as in training.
+- Unextracted problems count as misses.
+
+```bash
+mkdir -p logs
+set -a; source setup_scripts/.env; set +a
+
+# 1. jixia on the 69 statements (CPU; needs the Lean setup from step 2)
+sbatch --account=$ACCOUNT setup_scripts/mpr_extract.sh
+#    -> outputs/mpr/records.jsonl, outputs/mpr/extract_report.json (check for failures)
+
+# 2. Qwen embeddings of those records (GPU, a few minutes)
+sbatch --account=$ACCOUNT setup_scripts/mpr_embed.sbatch
+
+# 3. Score any number of checkpoints (GPU)
+sbatch --account=$ACCOUNT training/eval_mpr.sbatch outputs/runs/<run>/ckpt_epoch4.pt [more ckpts...]
+#    -> outputs/mpr/results/summary.md, summary.json, per_problem.jsonl
+```
+
+- Steps 1 and 2 only need to run once. Step 3 can be rerun for new checkpoints. Use `MPR_OUT=outputs/mpr/results_<name>` so earlier results aren't overwritten.
+- `per_problem.jsonl` holds, for each problem and model, the rank of every gold premise and the top 20 retrieved names.
+- **Recall ceiling:** a gold premise that is a definition, or isn't in the graph, can never be retrieved, because the model only ranks theorems. `summary.md` shows the resulting ceiling.
 
 ## Troubleshooting
 
