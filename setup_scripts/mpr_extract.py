@@ -43,19 +43,45 @@ def dotted(name) -> str:
     return ".".join(str(p) for p in name) if isinstance(name, list) else str(name)
 
 
-def run_jixia(lean_file: Path, raw_dir: Path, mathlib_dir: Path, jixia: Path, timeout: int) -> str | None:
-    """Returns None on success, else an error message."""
-    base = raw_dir / lean_file.stem
-    cmd = ["lake", "env", str(jixia), "-s", f"{base}.sym.json", "-d", f"{base}.decl.json",
-           "-m", f"{base}.mod.json", "-i", str(lean_file)]
-    try:
-        r = subprocess.run(cmd, cwd=mathlib_dir, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return f"timeout {timeout}s"
-    if r.returncode != 0:
-        return f"exit {r.returncode}: {(r.stderr or r.stdout).strip()[:3000]}"
+# Mathlib's lakefile `mathlibLeanOptions` (without the linters), used when compiling the statements
+MATHLIB_OPTIONS = ["-Dpp.unicode.fun=true", "-DautoImplicit=false", "-DmaxSynthPendingDepth=3"]
+PKG = "MathlibMPR"   # statements become modules MathlibMPR.<id>
+
+
+def lake_env(mathlib_dir: Path, src_root: Path, olean_root: Path) -> dict:
+    """The environment `lake env` gives inside Mathlib, plus our own source and .olean roots.
+
+    jixia's symbol pass finds a file's module name on the source search path and then imports
+    that module's compiled .olean, so each statement must be a compiled module that both search
+    paths can see (Mathlib's own files are, after `lake exe cache get`)."""
+    out = subprocess.run(["lake", "env", "env", "-0"], cwd=mathlib_dir, capture_output=True, check=True).stdout
+    env = dict(kv.split("=", 1) for kv in out.decode().split("\0") if "=" in kv)
+    for var, extra in (("LEAN_PATH", olean_root), ("LEAN_SRC_PATH", src_root)):
+        env[var] = os.pathsep.join(p for p in (env.get(var, ""), str(extra)) if p)
+    return env
+
+
+def run_one(pid: str, src_root: Path, olean_root: Path, raw_dir: Path, mathlib_dir: Path, jixia: Path,
+            env: dict, timeout: int) -> str | None:
+    """Compile <src_root>/MathlibMPR/<pid>.lean to an .olean, then run jixia on it.
+    Returns None on success, else an error message."""
+    lean_file = src_root / PKG / f"{pid}.lean"
+    olean = olean_root / PKG / f"{pid}.olean"
+    base = raw_dir / pid
+    steps = [
+        ("lean", ["lean", *MATHLIB_OPTIONS, "-R", str(src_root), "-o", str(olean), str(lean_file)]),
+        ("jixia", [str(jixia), "-s", f"{base}.sym.json", "-d", f"{base}.decl.json",
+                   "-m", f"{base}.mod.json", "-i", str(lean_file)]),
+    ]
+    for step, cmd in steps:
+        try:
+            r = subprocess.run(cmd, cwd=mathlib_dir, env=env, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return f"{step}: timeout {timeout}s"
+        if r.returncode != 0:
+            return f"{step}: exit {r.returncode}: {(r.stdout + r.stderr).strip()[:3000]}"
     if not Path(f"{base}.sym.json").exists():
-        return "no .sym.json written"
+        return "jixia: no .sym.json written"
     return None
 
 
@@ -83,19 +109,19 @@ def main() -> None:
         if not path.exists():
             raise SystemExit(f"not found: {path}")
     problems = json.loads(args.benchmark.read_text(encoding="utf-8"))[: args.limit]
-    lean_dir, raw_dir = args.out_dir / "lean", args.out_dir / "raw"
-    lean_dir.mkdir(parents=True, exist_ok=True)
-    raw_dir.mkdir(parents=True, exist_ok=True)
-    files = []
+    out_dir = args.out_dir.resolve()
+    src_root, olean_root, raw_dir = out_dir / "lean", out_dir / "olean", out_dir / "raw"
+    for d in (src_root / PKG, olean_root / PKG, raw_dir):
+        d.mkdir(parents=True, exist_ok=True)
     for prob in problems:
-        f = (lean_dir / f"{prob['id']}.lean").resolve()
-        f.write_text(prob["formal_statement"], encoding="utf-8")
-        files.append(f)
+        (src_root / PKG / f"{prob['id']}.lean").write_text(prob["formal_statement"], encoding="utf-8")
 
-    print(f"running jixia on {len(files)} files with {args.workers} workers", flush=True)
+    mathlib_dir = args.mathlib_dir.resolve()
+    env = lake_env(mathlib_dir, src_root, olean_root)
+    print(f"compiling and running jixia on {len(problems)} files with {args.workers} workers", flush=True)
     with ThreadPoolExecutor(args.workers) as ex:   # each call is its own process
-        errors = list(ex.map(lambda f: run_jixia(f, raw_dir.resolve(), args.mathlib_dir.resolve(),
-                                                 args.jixia_bin.resolve(), args.timeout), files))
+        errors = list(ex.map(lambda pr: run_one(pr["id"], src_root, olean_root, raw_dir, mathlib_dir,
+                                                args.jixia_bin.resolve(), env, args.timeout), problems))
 
     report, n_rows = [], 0
     with (args.out_dir / "records.jsonl").open("w", encoding="utf-8") as out:
@@ -104,7 +130,9 @@ def main() -> None:
             if err is not None:
                 entry.update(status="jixia_error", error=err)
                 report.append(entry)
-                print(f"{prob['id']}: {err.splitlines()[0]}", flush=True)
+                lines = err.splitlines()
+                first = next((l for l in lines if "error" in l.lower()), lines[0] if lines else err)
+                print(f"{prob['id']}: {err.split(':', 1)[0]}: {first[:300]}", flush=True)
                 continue
             rows = _merge_one(raw_dir, raw_dir / f"{prob['id']}.sym.json")
             m = pick_main(rows, prob["formal_main_result"])
