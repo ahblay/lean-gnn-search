@@ -100,6 +100,20 @@ def load_model(path: Path, in_dim: int, device):
     return f"{path.parent.name}/{path.stem}", model.eval().to(device), parse_edge_weights(a.get("edge_weight", "mean")), a
 
 
+def match_training_graph(g, E, models):
+    """(g, E) as the checkpoints were trained on: without tactic declarations if they were trained
+    by train_filtered.py. All checkpoints must agree."""
+    drop = {bool(m[3].get("drop_tactics")) for m in models}
+    if len(drop) > 1:
+        sys.exit("mixing checkpoints trained with and without tactic declarations; evaluate them separately")
+    if not drop.pop():
+        return g, E
+    from train_filtered import tactic_mask
+    keep = np.flatnonzero(~tactic_mask(g))
+    print(f"dropping {g.N - len(keep):,} tactic declarations, as in training", flush=True)
+    return g.subset(keep), np.asarray(E)[keep]
+
+
 def score_all(models, X: torch.Tensor, AT, AV, cand: int, scored: torch.Tensor) -> dict:
     """{label: score of every `scored` row against row `cand`}, for each model and for cosine."""
     out, mats = {}, {}
@@ -174,6 +188,8 @@ def main():
     g = load_graph_dir(args.graph_dir)
     E, emb_names = load_embeddings(args.emb_dir)
     check_alignment(g.names, emb_names)
+    models = [load_model(path, E.shape[1], device) for path in args.ckpt]
+    g, E = match_training_graph(g, E, models)
     problems = json.loads(args.benchmark.read_text(encoding="utf-8"))
     excluded = excluded_mask(g, {pr["formal_main_result"] for pr in problems})
     keep = np.flatnonzero(~excluded)
@@ -195,7 +211,6 @@ def main():
         r["row"] = i
     status = {e["id"]: e["status"] for e in json.loads((args.mpr_dir / "extract_report.json").read_text())}
 
-    models = [load_model(path, E.shape[1], device) for path in args.ckpt]
     labels = [m[0] for m in models] + ["cosine"]
     per_label = {label: [] for label in labels}
     rows = []

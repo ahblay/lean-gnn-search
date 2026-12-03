@@ -23,7 +23,8 @@ import numpy as np
 import scipy.sparse as sp
 import torch
 
-from eval_mpr import KS, aggregate, evaluate, extend, load_model, results_table, score_all, users_of, with_dependents
+from eval_mpr import (KS, aggregate, evaluate, extend, load_model, match_training_graph, results_table, score_all,
+                      users_of, with_dependents)
 from graph_data import check_alignment, load_embeddings, load_graph_dir
 from labels import LabelBuilder
 from schedule import build_schedule, human_theorem_mask
@@ -69,10 +70,11 @@ def main():
     g = load_graph_dir(args.graph_dir)
     E, emb_names = load_embeddings(args.emb_dir)
     check_alignment(g.names, emb_names)
+    models = [load_model(path, E.shape[1], device) for path in args.ckpt]
+    g, E = match_training_graph(g, E, models)
     sched = build_schedule(g, log=lambda *_: None)
     labeler = LabelBuilder("theorems", g, sched)
     human = human_theorem_mask(g)
-    models = [load_model(path, E.shape[1], device) for path in args.ckpt]
     labels = [m[0] for m in models] + ["cosine"]
 
     # the sample: queries held out by every run that have labels
