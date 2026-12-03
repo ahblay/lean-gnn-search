@@ -49,6 +49,11 @@ def dotted(name) -> str:
 
 # ---------------------------------------------------------------------------- graph pieces
 
+def users_of(g) -> sp.csr_matrix:
+    """Row j: the nodes that reference j, by type or value."""
+    return ((g.A_type + g.A_value) > 0).T.tocsr()
+
+
 def excluded_mask(g, start_names: set[str]) -> np.ndarray:
     """bool[N]: nodes named in start_names, their helpers, and every node that (transitively)
     references any of them, by type or value."""
@@ -57,8 +62,12 @@ def excluded_mask(g, start_names: set[str]) -> np.ndarray:
         first.setdefault(n, i)
     seen = np.zeros(g.N, dtype=bool)
     seen[np.array([first[n] for n in start_names if n in first], dtype=np.int64)] = True
-    seen |= seen[helper_groups(g)]
-    users = ((g.A_type + g.A_value) > 0).T.tocsr()   # row j: the nodes that reference j
+    return close_over_users(seen, helper_groups(g), users_of(g))
+
+
+def close_over_users(seen: np.ndarray, owner: np.ndarray, users: sp.csr_matrix) -> np.ndarray:
+    """Adds to `seen` (in place) the helpers of its nodes and everything that transitively uses them."""
+    seen |= seen[owner]
     frontier = np.flatnonzero(seen)
     while len(frontier):
         nxt = np.unique(_gather_rows(users.indptr, users.indices, frontier))
