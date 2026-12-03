@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from conftest import ROOT, random_records, write_graph_dir
-from eval_heldout import entry_rows, query_graph
+from eval_heldout import query_graph
 from eval_mpr import relation_mats
 from graph_data import RELATIONS, PrefixGraph, load_embeddings, load_graph_dir, parse_edge_weights
 from schedule import build_schedule, human_theorem_mask
@@ -37,7 +37,7 @@ def test_prefix_matches_training_path(rand, edge_weight):
 
     m = np.zeros(g.N, dtype=bool)
     m[order[:t]] = True
-    AT, AV = query_graph(g, entry_rows(g.A_type), entry_rows(g.A_value), m, c)
+    AT, AV = query_graph(g, m, c)
     mats = relation_mats(AT, AV, RELATIONS, parse_edge_weights(edge_weight), torch.device("cpu"))
     X = torch.from_numpy(np.concatenate([E, E[c:c + 1]]))
     scored = np.flatnonzero(target & m)
@@ -75,7 +75,7 @@ def test_end_to_end(tmp_path):
     assert r.returncode == 0, r.stderr + r.stdout
     summary = json.loads((out / "summary.json").read_text())
     rows = [json.loads(l) for l in (out / "per_query.jsonl").read_text().splitlines()]
-    assert 0 < summary["n_queries"] <= 8
+    assert 0 < summary["full"]["n"] <= 8
     assert {r["setting"] for r in rows} == {"prefix", "full"}
     for r_ in rows:
         assert set(r_["models"]) == {"run_a/ckpt_epoch3", "run_b/ckpt_epoch3", "cosine"}

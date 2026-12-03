@@ -1,22 +1,16 @@
-"""Evaluate trained checkpoints on LeanGraphSearch's MathlibMPR premise-selection benchmark.
+"""Evaluate checkpoints on LeanGraphSearch's MathlibMPR premise-selection benchmark.
 
-Each MathlibMPR problem is a theorem from a recent Mathlib PR plus the premises its real proof
-used (`premise_group`). For every problem, as in training:
-  - K is the whole library graph, minus any benchmark theorem that is already in the snapshot
-    together with its helpers and everything that depends on it (so nothing downstream of a
-    benchmark theorem leaks in),
-  - the declarations the statement file introduces before the theorem (new definitions from the
-    PR, and their helpers) are added to K with their type and value edges,
-  - the theorem is attached with only its typeRef edges, message passing runs, and the human
-    theorems in K are ranked (the same scored set as training).
-Scoring uses LeanGraphSearch's own `score_one`/`aggregate` (group Recall@k and Covered@k), next to
-a Qwen-cosine baseline on the same scored set.
+For each problem, as in training: K is the library graph (minus any benchmark theorem already in
+it, with its helpers and everything that depends on it), plus the declarations the statement file
+adds (new definitions from the PR). The theorem is attached with only its typeRefs, message passing
+runs, and the human theorems are ranked. Scored with LeanGraphSearch's group Recall@k / Covered@k,
+next to a Qwen-cosine baseline.
 
 Inputs come from setup_scripts/mpr_extract.py (records.jsonl) and setup_scripts/mpr_embed.sbatch.
 
 Usage:
   python training/eval_mpr.py --graph-dir $GRAPH_DIR --emb-dir $EMB_DIR --mpr-dir outputs/mpr \
-      --ckpt outputs/runs/A/ckpt_epoch4.pt outputs/runs/B/ckpt_epoch1.pt --out outputs/mpr/results
+      --ckpt outputs/runs/A/ckpt_epoch4.pt [...] --out outputs/mpr/results
 Writes <out>/per_problem.jsonl, <out>/summary.json and <out>/summary.md.
 """
 
@@ -25,7 +19,6 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-import time
 from pathlib import Path
 
 import numpy as np
@@ -41,33 +34,23 @@ sys.path.insert(0, str(REPO_ROOT / "LeanGraphSearch" / "src"))
 from leansearchv2.eval.premise_metrics import aggregate, score_one  # noqa: E402
 
 KS = [5, 10, 16, 20, 30, 50]
+TOP = 20   # top-ranked names saved per problem and model
 
 
 def dotted(name) -> str:
-    return ".".join(str(p) for p in name) if isinstance(name, list) else str(name)
+    return ".".join(map(str, name)) if isinstance(name, list) else str(name)
 
 
-# ---------------------------------------------------------------------------- graph pieces
+# ---------------------------------------------------------------------------- graph
 
 def users_of(g) -> sp.csr_matrix:
-    """Row j: the nodes that reference j, by type or value."""
+    """Row j lists the nodes that reference j, by type or value."""
     return ((g.A_type + g.A_value) > 0).T.tocsr()
 
 
-def excluded_mask(g, start_names: set[str]) -> np.ndarray:
-    """bool[N]: nodes named in start_names, their helpers, and every node that (transitively)
-    references any of them, by type or value."""
-    first = {}
-    for i, n in enumerate(g.names):
-        first.setdefault(n, i)
-    seen = np.zeros(g.N, dtype=bool)
-    seen[np.array([first[n] for n in start_names if n in first], dtype=np.int64)] = True
-    return close_over_users(seen, helper_groups(g), users_of(g))
-
-
-def close_over_users(seen: np.ndarray, owner: np.ndarray, users: sp.csr_matrix) -> np.ndarray:
-    """Adds to `seen` (in place) the helpers of its nodes and everything that transitively uses them."""
-    seen |= seen[owner]
+def with_dependents(seen: np.ndarray, owner: np.ndarray, users: sp.csr_matrix) -> np.ndarray:
+    """`seen`, plus the helpers of its nodes and every node that transitively references them."""
+    seen = seen | seen[owner]
     frontier = np.flatnonzero(seen)
     while len(frontier):
         nxt = np.unique(_gather_rows(users.indptr, users.indices, frontier))
@@ -76,61 +59,100 @@ def close_over_users(seen: np.ndarray, owner: np.ndarray, users: sp.csr_matrix) 
     return seen
 
 
-def extend(A_K: sp.csr_matrix, rows: list[np.ndarray], n: int) -> sp.csr_matrix:
-    """A_K (K x K) with K's rows widened to n columns and `rows` appended (column lists)."""
-    nK = A_K.shape[0]
-    top = sp.csr_matrix((A_K.data, A_K.indices, A_K.indptr), shape=(nK, n))
-    lens = [len(r) for r in rows]
-    idx = np.concatenate(rows).astype(np.int64) if sum(lens) else np.empty(0, np.int64)
-    bot = sp.csr_matrix((np.ones(len(idx), np.float32), idx, np.concatenate([[0], np.cumsum(lens)])),
-                        shape=(len(rows), n))
-    A = sp.vstack([top, bot], format="csr")
+def excluded_mask(g, names: set[str]) -> np.ndarray:
+    """bool[N]: the nodes called `names`, their helpers, and everything that depends on them."""
+    seen = np.array([n in names for n in g.names], dtype=bool)
+    return with_dependents(seen, helper_groups(g), users_of(g))
+
+
+def extend(A: sp.csr_matrix, rows: list[np.ndarray], n: int) -> sp.csr_matrix:
+    """A widened to n columns, with `rows` (each a list of column indices) appended."""
+    new = sp.csr_matrix((np.ones(sum(map(len, rows)), np.float32),
+                         np.concatenate([np.empty(0, np.int64), *rows]),
+                         np.cumsum([0, *map(len, rows)])), shape=(len(rows), n))
+    A = sp.vstack([sp.csr_matrix((A.data, A.indices, A.indptr), shape=(A.shape[0], n)), new], format="csr")
     A.sort_indices()
     return A
 
 
-def weighted(A: sp.csr_matrix, kind: str, device) -> torch.Tensor:
-    """Row-normalised torch CSR, with the same schemes as graph_data._edge_weights."""
-    deg = np.diff(A.indptr)
-    d = np.maximum(deg, 1).astype(np.float32)
-    w = {"mean": 1.0 / d, "sum": np.ones_like(d), "sqrt": d ** -0.5}[kind]
-    return torch.sparse_csr_tensor(torch.from_numpy(A.indptr.astype(np.int64)),
-                                   torch.from_numpy(A.indices.astype(np.int64)),
-                                   torch.from_numpy(np.repeat(w, deg).astype(np.float32)),
-                                   size=A.shape).to(device)
-
-
 def relation_mats(AT: sp.csr_matrix, AV: sp.csr_matrix, relations, kinds: dict, device) -> dict:
-    """Same semantics as PrefixGraph.mats: the candidate has a type row but no value row, so
-    type_rev hears from it and value_rev does not."""
-    out = {}
-    if "type_fwd" in relations:
-        out["type_fwd"] = weighted(AT, kinds["type_fwd"], device)
-    if "type_rev" in relations:
-        out["type_rev"] = weighted(AT.T.tocsr(), kinds["type_rev"], device)
-    if "value_fwd" in relations:
-        out["value_fwd"] = weighted(AV, kinds["value_fwd"], device)
-    if "value_rev" in relations:
-        out["value_rev"] = weighted(AV.T.tocsr(), kinds["value_rev"], device)
+    """The model's input matrices, as PrefixGraph.mats builds them in training."""
+    def to_torch(A, kind):
+        deg = np.diff(A.indptr)
+        d = np.maximum(deg, 1).astype(np.float32)
+        w = {"mean": 1 / d, "sum": np.ones_like(d), "sqrt": d ** -0.5}[kind]
+        return torch.sparse_csr_tensor(torch.from_numpy(A.indptr.astype(np.int64)),
+                                       torch.from_numpy(A.indices.astype(np.int64)),
+                                       torch.from_numpy(np.repeat(w, deg)), size=A.shape).to(device)
+    source = {"type_fwd": AT, "type_rev": AT.T, "value_fwd": AV, "value_rev": AV.T}
+    return {r: to_torch(source[r].tocsr(), kinds[r]) for r in relations}
+
+
+# ---------------------------------------------------------------------------- models and scoring
+
+def load_model(path: Path, in_dim: int, device):
+    """(label, model, edge-weight kinds, training args) of a checkpoint."""
+    s = torch.load(path, map_location="cpu", weights_only=False)
+    a = s["args"]
+    model = LeanGNN(in_dim, a["dim"], a["rounds"], tuple(a["relations"]), a["head_hidden"], a["head_layers"],
+                    grad_ckpt=False)
+    model.load_state_dict(s["model"])
+    return f"{path.parent.name}/{path.stem}", model.eval().to(device), parse_edge_weights(a.get("edge_weight", "mean")), a
+
+
+def score_all(models, X: torch.Tensor, AT, AV, cand: int, scored: torch.Tensor) -> dict:
+    """{label: score of every `scored` row against row `cand`}, for each model and for cosine."""
+    out, mats = {}, {}
+    with torch.no_grad():
+        for label, model, kinds, _ in models:
+            key = (model.relations, tuple(sorted(kinds.items())))
+            if key not in mats:
+                mats[key] = relation_mats(AT, AV, model.relations, kinds, X.device)
+            with torch.autocast(X.device.type, dtype=torch.bfloat16, enabled=X.device.type == "cuda"):
+                out[label] = model(X, mats[key], cand, scored).float()
+        out["cosine"] = X[scored].float() @ X[cand].float()
     return out
 
 
-# ---------------------------------------------------------------------------- models
-
-def load_model(path: Path, in_dim: int, device):
-    s = torch.load(path, map_location="cpu", weights_only=False)
-    a = s["args"]
-    model = LeanGNN(in_dim, a["dim"], a["rounds"], tuple(a["relations"]), a["head_hidden"],
-                    a["head_layers"], grad_ckpt=False)
-    model.load_state_dict(s["model"])
-    model.eval().to(device)
-    desc = (f"dim {a['dim']}, rounds {a['rounds']}, head {a['head_hidden']}x{a['head_layers']}, "
-            f"relations {','.join(a['relations']) or 'none'}, epoch {s.get('epoch')}")
-    return model, a.get("edge_weight", "mean"), desc
+def evaluate(scores: torch.Tensor, names: list[str], groups: list[dict], gold: dict[str, int]) -> dict:
+    """LeanGraphSearch's metrics for one query, each gold premise's rank (ties count against it),
+    and the top names. `gold` maps gold names to their index in `scores`."""
+    top = [names[i] for i in torch.topk(scores, min(KS[-1], len(scores))).indices.tolist()]
+    ranks = {name: int((scores >= scores[i]).sum()) for name, i in gold.items()}
+    return {**score_one(top, groups, KS), "gold_ranks": ranks, "top": top[:TOP]}
 
 
-def label_for(path: Path) -> str:
-    return f"{path.parent.name}/{path.stem}"
+def results_table(results: dict, extra_cols=()) -> list[str]:
+    """Markdown table of {label: aggregate(...)} (plus any extra per-label columns)."""
+    head = [f"R@{k}" for k in KS] + [f"Cov@{k}" for k in KS] + list(extra_cols)
+    lines = ["| model | " + " | ".join(head) + " |", "|---|" + "---:|" * len(head)]
+    for label, m in results.items():
+        vals = [m["recall_group"][k] for k in KS] + [m["covered"][k] for k in KS] + [m[c] for c in extra_cols]
+        lines.append(f"| {label} | " + " | ".join(f"{v:.1f}" for v in vals) + " |")
+    return lines
+
+
+# ---------------------------------------------------------------------------- one problem
+
+def problem_graph(records: list[dict], AT_K, AV_K, pos: dict[str, int]):
+    """Append a problem's new declarations to K, then its main theorem as the last row (typeRefs only).
+    Returns AT, AV, the appended records (main last) and the number of the main's unresolved typeRefs."""
+    nK = AT_K.shape[0]
+    main = next(r for r in records if r["role"] == "main")
+    extras = [r for r in records if r["role"] == "extra" and dotted(r["name"]) not in pos]
+    new_pos = {dotted(r["name"]): nK + j for j, r in enumerate(extras)}
+    find = lambda ref: new_pos.get(dotted(ref), pos.get(dotted(ref)))  # noqa: E731
+
+    def refs(r, field, me):
+        return np.array(sorted({find(x) for x in r.get(field) or []} - {None, me}), dtype=np.int64)
+
+    cand = nK + len(extras)
+    AT = extend(AT_K, [refs(r, "typeReferences", nK + j) for j, r in enumerate(extras)]
+                + [refs(main, "typeReferences", cand)], cand + 1)
+    AV = extend(AV_K, [refs(r, "valueReferences", nK + j) for j, r in enumerate(extras)]
+                + [np.empty(0, np.int64)], cand + 1)
+    unresolved = sum(find(x) is None for x in main.get("typeReferences") or [])
+    return AT, AV, extras + [main], unresolved
 
 
 # ---------------------------------------------------------------------------- main
@@ -141,187 +163,84 @@ def main():
     p.add_argument("--emb-dir", type=Path, required=True)
     p.add_argument("--mpr-dir", type=Path, required=True, help="output of mpr_extract.py + mpr_embed.sbatch")
     p.add_argument("--benchmark", type=Path, default=REPO_ROOT / "LeanGraphSearch" / "benchmark" / "MathlibMPR.json")
-    p.add_argument("--ckpt", type=Path, nargs="*", default=[], help="checkpoints (ckpt*.pt) to evaluate")
+    p.add_argument("--ckpt", type=Path, nargs="+", required=True)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    p.add_argument("--no-amp", action="store_true")
-    p.add_argument("--top", type=int, default=20, help="top-ranked names saved per problem and model")
     args = p.parse_args()
     device = torch.device(args.device)
-    amp = device.type == "cuda" and not args.no_amp
     args.out.mkdir(parents=True, exist_ok=True)
-    t_start = time.time()
 
-    # ---- library
+    # the library, minus any benchmark theorem already in it
     g = load_graph_dir(args.graph_dir)
     E, emb_names = load_embeddings(args.emb_dir)
     check_alignment(g.names, emb_names)
-    problems = {pr["id"]: pr for pr in json.loads(args.benchmark.read_text(encoding="utf-8"))}
-    snapshot = set(g.names)
-    in_snapshot = {pid for pid, pr in problems.items() if pr["formal_main_result"] in snapshot}
-    excl = excluded_mask(g, {problems[pid]["formal_main_result"] for pid in in_snapshot})
-    keep = np.flatnonzero(~excl)
+    problems = json.loads(args.benchmark.read_text(encoding="utf-8"))
+    excluded = excluded_mask(g, {pr["formal_main_result"] for pr in problems})
+    keep = np.flatnonzero(~excluded)
     nK = len(keep)
-    print(f"library {g.N:,} nodes; {len(in_snapshot)} benchmark theorems already in it; "
-          f"excluding {int(excl.sum()):,} nodes (them, their helpers and dependents) -> |K| {nK:,}", flush=True)
-    AT_K = g.A_type[keep][:, keep].tocsr()
-    AV_K = g.A_value[keep][:, keep].tocsr()
-    pos_of = {}
-    for pos, i in enumerate(keep):
-        pos_of.setdefault(g.names[i], pos)
+    print(f"|K| = {nK:,} ({int(excluded.sum()):,} nodes excluded)", flush=True)
+    AT_K, AV_K = g.A_type[keep][:, keep].tocsr(), g.A_value[keep][:, keep].tocsr()
     K_names = [g.names[i] for i in keep]
-    K_target = human_theorem_mask(g)[keep]
+    pos = {}
+    for i, name in enumerate(K_names):
+        pos.setdefault(name, i)
+    K_scored = np.flatnonzero(human_theorem_mask(g)[keep])
+    X_K = torch.from_numpy(np.asarray(E[keep], dtype=np.float16)).to(device)
 
-    # ---- benchmark records + their embeddings
-    records = [json.loads(l) for l in (args.mpr_dir / "records.jsonl").open(encoding="utf-8") if l.strip()]
-    shard = args.mpr_dir / "emb" / "shard_0_of_1"
-    XR, r_names = load_embeddings(shard)
+    # the benchmark's extracted declarations and their embeddings
+    records = [json.loads(line) for line in (args.mpr_dir / "records.jsonl").open(encoding="utf-8")]
+    R, r_names = load_embeddings(args.mpr_dir / "emb" / "shard_0_of_1")
     check_alignment([dotted(r["name"]) for r in records], r_names, "records.jsonl", "mpr embeddings")
-    if XR.shape[1] != E.shape[1]:
-        raise SystemExit(f"embedding width {XR.shape[1]} != library {E.shape[1]}")
-    by_problem: dict[str, list[int]] = {}
     for i, r in enumerate(records):
-        by_problem.setdefault(r["benchmark_id"], []).append(i)
-    report = {e["id"]: e for e in json.loads((args.mpr_dir / "extract_report.json").read_text())}
+        r["row"] = i
+    status = {e["id"]: e["status"] for e in json.loads((args.mpr_dir / "extract_report.json").read_text())}
 
-    # ---- models
-    models = []
-    for path in args.ckpt:
-        m, ew, desc = load_model(path, E.shape[1], device)
-        models.append((label_for(path), m, parse_edge_weights(ew), desc))
-        print(f"model {label_for(path)}: {desc}, edge weights {ew}", flush=True)
-    labels = [lab for lab, *_ in models] + ["cosine"]
-
-    max_extra = max((len(v) for v in by_problem.values()), default=0)
-    X = torch.empty(nK + max_extra + 1, E.shape[1], dtype=torch.float16, device=device)
-    for s in range(0, nK, 50_000):   # fill K's features in chunks (E is memory-mapped)
-        ids = keep[s:s + 50_000]
-        X[s:s + len(ids)] = torch.from_numpy(np.asarray(E[ids], dtype=np.float16)).to(device)
-
-    rows_out, scored_rows = [], {lab: [] for lab in labels}
-    for pid, prob in problems.items():
-        rec_ids = by_problem.get(pid)
+    models = [load_model(path, E.shape[1], device) for path in args.ckpt]
+    labels = [m[0] for m in models] + ["cosine"]
+    per_label = {label: [] for label in labels}
+    rows = []
+    for prob in problems:
         groups = prob["premise_group"]
-        info = {"id": pid, "main_name": prob["formal_main_result"], "in_snapshot": pid in in_snapshot,
-                "status": report.get(pid, {}).get("status", "missing")}
-        if not rec_ids or info["status"] != "ok":
-            for lab in labels:   # an unextracted problem counts as a complete miss
-                scored_rows[lab].append(score_one([], groups, KS))
-            rows_out.append(info)
-            print(f"{pid}: skipped ({info['status']})", flush=True)
+        row = {"id": prob["id"], "main_name": prob["formal_main_result"], "status": status.get(prob["id"], "missing")}
+        rows.append(row)
+        if row["status"] != "ok":   # an unextracted problem counts as a complete miss
+            for label in labels:
+                per_label[label].append(score_one([], groups, KS))
             continue
 
-        main_i = next(i for i in rec_ids if records[i]["role"] == "main")
-        extras = [i for i in rec_ids if records[i]["role"] == "extra" and dotted(records[i]["name"]) not in pos_of]
-        x_pos = {dotted(records[i]["name"]): nK + j for j, i in enumerate(extras)}
-        cand = nK + len(extras)
-        n = cand + 1
-        unresolved = {"type": 0, "value": 0}
+        AT, AV, new, unresolved = problem_graph([r for r in records if r["benchmark_id"] == prob["id"]],
+                                                AT_K, AV_K, pos)
+        new_scored = [nK + j for j, r in enumerate(new[:-1]) if r["kind"] == "theorem" and not r.get("auto_generated")]
+        scored = np.concatenate([K_scored, np.array(new_scored, dtype=np.int64)])
+        all_names = K_names + [dotted(r["name"]) for r in new]
+        names = [all_names[i] for i in scored]
+        docs = {d for grp in groups for d in grp["docs"]}
+        gold = {name: i for i, name in enumerate(names) if name in docs}
+        X = torch.cat([X_K, torch.from_numpy(np.asarray(R[[r["row"] for r in new]], dtype=np.float16)).to(device)])
 
-        def resolve(i, field, self_pos):
-            out = set()
-            for ref in records[i].get(field) or []:
-                name = dotted(ref)
-                q = x_pos.get(name, pos_of.get(name))
-                if q is None:
-                    if i == main_i:
-                        unresolved["type" if field == "typeReferences" else "value"] += 1
-                elif q != self_pos:
-                    out.add(q)
-            return np.array(sorted(out), dtype=np.int64)
+        scores = score_all(models, X, AT, AV, len(X) - 1, torch.from_numpy(scored).to(device))
+        row.update(n_type_refs=int(AT[-1].nnz), n_type_refs_unresolved=unresolved, gold_groups=len(groups),
+                   gold_groups_reachable=sum(any(d in gold for d in grp["docs"]) for grp in groups),
+                   models={label: evaluate(s, names, groups, gold) for label, s in scores.items()})
+        for label in labels:
+            per_label[label].append(row["models"][label])
+        print(f"{prob['id']}: R@16 " + "  ".join(f"{label} {row['models'][label]['recall_group'][16]:.2f}"
+                                                 for label in labels), flush=True)
 
-        type_rows = [resolve(i, "typeReferences", nK + j) for j, i in enumerate(extras)]
-        value_rows = [resolve(i, "valueReferences", nK + j) for j, i in enumerate(extras)]
-        cand_types = resolve(main_i, "typeReferences", cand)
-        AT = extend(AT_K, type_rows + [cand_types], n)
-        AV = extend(AV_K, value_rows + [np.empty(0, np.int64)], n)
-
-        x_target = np.array([records[i].get("kind") == "theorem" and not records[i].get("auto_generated")
-                             for i in extras], dtype=bool)
-        scored = np.concatenate([np.flatnonzero(K_target), nK + np.flatnonzero(x_target)])
-        scored_names = K_names + [dotted(records[i]["name"]) for i in extras]
-        scored_names = [scored_names[q] for q in scored]
-        scored_set = set(scored_names)
-        scored_t = torch.from_numpy(scored).to(device)
-
-        for j, i in enumerate(extras):
-            X[nK + j] = torch.from_numpy(np.asarray(XR[i], dtype=np.float16)).to(device)
-        X[cand] = torch.from_numpy(np.asarray(XR[main_i], dtype=np.float16)).to(device)
-        Xq = X[:n]
-
-        reachable = [g_ for g_ in groups if any(d in scored_set for d in g_["docs"])]
-        info.update(n_extra=len(extras), n_type_refs=int(len(cand_types)),
-                    n_type_refs_unresolved=unresolved["type"],
-                    gold_groups=len(groups), gold_groups_reachable=len(reachable),
-                    unreachable_docs=sorted({d for g_ in groups for d in g_["docs"]} - scored_set),
-                    models={})
-
-        mats_cache = {}
-        results = []
-        for lab, model, kinds, _ in models:
-            key = (model.relations, tuple(sorted(kinds.items())))
-            if key not in mats_cache:
-                mats_cache[key] = relation_mats(AT, AV, model.relations, kinds, device)
-            with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
-                logits = model(Xq, mats_cache[key], cand, scored_t)
-            results.append((lab, logits.float()))
-        with torch.no_grad():
-            q = Xq[cand].float()
-            cos = torch.cat([Xq[scored_t[s:s + 65536]].float() @ q for s in range(0, len(scored), 65536)])
-        results.append(("cosine", cos))
-
-        name_to_idx = {nm: k for k, nm in enumerate(scored_names)}
-        gold_docs = {d for g_ in groups for d in g_["docs"]} & set(name_to_idx)
-        for lab, scores in results:
-            top = torch.topk(scores, min(max(KS[-1], args.top), len(scores))).indices.cpu().numpy()
-            retrieved = [scored_names[t] for t in top]
-            sc = score_one(retrieved, groups, KS)
-            scored_rows[lab].append(sc)
-            # pessimistic rank (ties count against) of every gold doc that can be ranked
-            ranks = {d: int((scores >= scores[name_to_idx[d]]).sum()) for d in sorted(gold_docs)}
-            info["models"][lab] = {"recall_group": sc["recall_group"], "covered": sc["covered"],
-                                   "gold_ranks": ranks, "top": retrieved[: args.top]}
-        rows_out.append(info)
-        mr = {lab: info["models"][lab]["recall_group"][16] for lab in labels}
-        print(f"{pid}: |K|+{len(extras)} typeRefs {len(cand_types)} (+{unresolved['type']} unresolved) "
-              f"groups {len(reachable)}/{len(groups)} reachable  R@16 "
-              + "  ".join(f"{lab} {v:.2f}" for lab, v in mr.items()), flush=True)
-        del mats_cache
-
-    # ---- summaries: all 69 (failures = misses), and the problems not in the training snapshot
-    ids = list(problems)
-    unseen = [k for k, pid in enumerate(ids) if pid not in in_snapshot]
-    subsets = {"all": list(range(len(ids))), "not_in_snapshot": unseen}
-    summary = {"n_problems": len(ids), "n_extracted": sum(r.get("status") == "ok" for r in rows_out),
-               "in_snapshot": sorted(in_snapshot), "excluded_nodes": int(excl.sum()), "K": nK,
-               "models": {lab: desc for lab, _, _, desc in models}, "ks": KS, "results": {}}
-    ceiling = []
-    for r in rows_out:
-        gg = r.get("gold_groups") or len(problems[r["id"]]["premise_group"])
-        ceiling.append(r.get("gold_groups_reachable", 0) / max(gg, 1))
-    for sub, idx in subsets.items():
-        summary["results"][sub] = {"n": len(idx), "recall_ceiling": 100 * float(np.mean([ceiling[k] for k in idx]))}
-        for lab in labels:
-            summary["results"][sub][lab] = aggregate([scored_rows[lab][k] for k in idx], KS)
-    (args.out / "per_problem.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows_out))
+    ceiling = 100 * np.mean([r.get("gold_groups_reachable", 0) / len(pr["premise_group"])
+                             for r, pr in zip(rows, problems)])
+    results = {label: aggregate(per_label[label], KS) for label in labels}
+    n_ok = sum(r["status"] == "ok" for r in rows)
+    summary = {"n_problems": len(problems), "n_extracted": n_ok, "excluded_nodes": int(excluded.sum()), "K": nK,
+               "recall_ceiling": float(ceiling), "ks": KS, "results": results}
+    md = ["# MathlibMPR premise retrieval\n",
+          f"{n_ok}/{len(problems)} problems extracted (the rest count as misses). |K| = {nK:,}. "
+          f"Recall ceiling {ceiling:.1f}% (gold groups with a premise among the scored theorems). "
+          "Group Recall@k / Covered@k in percent.\n", *results_table(results)]
+    (args.out / "per_problem.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
     (args.out / "summary.json").write_text(json.dumps(summary, indent=1))
-
-    md = [f"# MathlibMPR premise retrieval\n",
-          f"{summary['n_extracted']}/{len(ids)} problems extracted; unextracted ones count as misses. "
-          f"|K| = {nK:,} after excluding {int(excl.sum()):,} nodes. "
-          f"Group Recall@k / Covered@k in percent (LeanGraphSearch's metric).\n"]
-    for sub, res in summary["results"].items():
-        md.append(f"\n## {sub} (n = {res['n']}; recall ceiling {res['recall_ceiling']:.1f}%: "
-                  f"groups with a gold premise among the scored theorems)\n")
-        md.append("| model | " + " | ".join(f"R@{k}" for k in KS) + " | " + " | ".join(f"Cov@{k}" for k in KS) + " |")
-        md.append("|---|" + "---:|" * (2 * len(KS)))
-        for lab in labels:
-            m = res[lab]
-            md.append(f"| {lab} | " + " | ".join(f"{m['recall_group'][k]:.1f}" for k in KS) + " | "
-                      + " | ".join(f"{m['covered'][k]:.1f}" for k in KS) + " |")
     (args.out / "summary.md").write_text("\n".join(md) + "\n")
     print("\n".join(md))
-    print(f"\nwrote {args.out}/summary.md, summary.json, per_problem.jsonl in {time.time() - t_start:.0f}s")
 
 
 if __name__ == "__main__":

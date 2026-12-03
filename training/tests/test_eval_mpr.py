@@ -123,13 +123,11 @@ def test_end_to_end(tmp_path):
     summary = json.loads((out / "summary.json").read_text())
     rows = {x["id"]: x for x in map(json.loads, (out / "per_problem.jsonl").read_text().splitlines())}
 
-    assert summary["in_snapshot"] == ["p2"]
-    assert summary["results"]["not_in_snapshot"]["n"] == 2
+    assert summary["n_extracted"] == 2 and summary["excluded_nodes"] > 0
     assert rows["p3"]["status"] == "jixia_error" and "models" not in rows["p3"]
     p1 = rows["p1"]
-    assert p1["n_extra"] == 1 and p1["n_type_refs"] == 2 and p1["n_type_refs_unresolved"] == 1
-    assert p1["unreachable_docs"] == ["New.f"]          # a definition: never scored
-    assert p1["gold_groups_reachable"] == 1
+    assert p1["n_type_refs"] == 2 and p1["n_type_refs_unresolved"] == 1
+    assert p1["gold_groups_reachable"] == 1             # New.f is a definition: never scored
     for lab in ("run_a/ckpt_epoch1", "cosine"):
         assert set(p1["models"][lab]["gold_ranks"]) == {thm[5]}
     # p2's own theorem and everything depending on it are gone from K, so it can't retrieve them
