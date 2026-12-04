@@ -60,15 +60,21 @@ CSV_COLUMNS = (["epoch", "step", "pos", "level", "name", "held_out", "n_labels",
 
 def rank_metrics(scores: torch.Tensor, lab_idx: torch.Tensor, prefix: str) -> dict:
     """Rank of each true lemma among the scored nodes (1 = best; ties count against it)."""
+
     ranks = []
+
     for chunk in lab_idx.split(64):  # rank = number of scored nodes scoring >= this one
         ranks.append((scores[None, :] >= scores[chunk, None]).sum(1))
+
     ranks = torch.cat(ranks).cpu().numpy()
+
     out = {f"{prefix}r{k}": float((ranks <= k).mean()) for k in KS}
     out.update({f"{prefix}all{k}": float(ranks.max() <= k) for k in ALL_KS})
+
     out[f"{prefix}mrr"] = float(1.0 / ranks.min())
     out[f"{prefix}mean_rank"] = float(ranks.mean())
     out[f"{prefix}ranks"] = ";".join(str(int(r)) for r in np.sort(ranks))
+    
     return out
 
 

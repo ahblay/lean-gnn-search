@@ -47,6 +47,18 @@ def dotted(name) -> str:
 MATHLIB_OPTIONS = ["-Dpp.unicode.fun=true", "-DautoImplicit=false", "-DmaxSynthPendingDepth=3"]
 PKG = "MathlibMPR"   # statements become modules MathlibMPR.<id>
 
+# per-problem lines inserted after the imports, for statements that use notation without opening its scope
+EXTRA_OPEN = {"mathlibmpr_022": "open scoped Real"}
+
+
+def with_opens(pid: str, text: str) -> str:
+    extra = EXTRA_OPEN.get(pid)
+    if not extra:
+        return text
+    lines = text.splitlines()
+    last_import = max((i for i, l in enumerate(lines) if l.startswith("import ")), default=-1)
+    lines.insert(last_import + 1, extra)
+    return "\n".join(lines) + "\n"
 
 def lake_env(mathlib_dir: Path, src_root: Path, olean_root: Path) -> dict:
     """The environment `lake env` gives inside Mathlib, plus our own source and .olean roots.
@@ -114,7 +126,8 @@ def main() -> None:
     for d in (src_root / PKG, olean_root / PKG, raw_dir):
         d.mkdir(parents=True, exist_ok=True)
     for prob in problems:
-        (src_root / PKG / f"{prob['id']}.lean").write_text(prob["formal_statement"], encoding="utf-8")
+        (src_root / PKG / f"{prob['id']}.lean").write_text(
+            with_opens(prob["id"], prob["formal_statement"]), encoding="utf-8")
 
     mathlib_dir = args.mathlib_dir.resolve()
     env = lake_env(mathlib_dir, src_root, olean_root)
