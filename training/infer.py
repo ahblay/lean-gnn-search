@@ -28,7 +28,7 @@ def build_mlp(in_dim, hidden_dim, out_dim, n_layers):
 
 
 def _spmm(A: torch.Tensor, X: torch.Tensor) -> torch.Tensor:
-    """Sparse @ dense in fp32: sparse matmul has no bf16 kernel, so autocast is disabled here."""
+    #Sparse @ dense in fp32: sparse matmul has no bf16 kernel so autocast is disabled here
     with torch.autocast(device_type=X.device.type, enabled=False):
         return torch.sparse.mm(A, X.float())
 

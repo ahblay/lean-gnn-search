@@ -49,7 +49,7 @@ class LabelBuilder:
         return self.AV.indices[self.AV.indptr[i]:self.AV.indptr[i + 1]]
 
     def labels(self, c: int) -> np.ndarray:
-        """Sorted node ids of c's true lemmas (may be empty)."""
+        # Sorted node ids of c's true lemmas (may be empty)
 
         own = self.s.owner == c  # c and its helpers
         refs, seen, stack = [], {c}, [c]
