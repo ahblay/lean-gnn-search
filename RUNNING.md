@@ -8,7 +8,6 @@ These are the steps for running everything, from Mathlib declarations to a train
 
 | Step | What | Where | Script | Output |
 |---|---|---|---|---|
-| 0 | Local tests | laptop | `pytest training/tests` | — |
 | 1 | One-time setup | login node | venv + `.env` files | — |
 | 2 | Extract declarations | login node + CPU job | `setup_scripts/extract.sh` | `mathlib_declarations.jsonl` |
 | 3 | Qwen embeddings | login node + GPU array job | `setup_scripts/embedding_scripts/*` | `embeddings.npy`, `names.json` |
@@ -21,31 +20,13 @@ These are the steps for running everything, from Mathlib declarations to a train
 
 If you already have a JSONL **and embeddings made from that exact JSONL**, skip steps 2–3 and start at step 4. Embeddings from a different extraction (another Mathlib version, or another run of jixia) don't line up row for row, and step 4 will fail.
 
-### Cluster basics that trip people up
+### Cluster stuff
 
-- **Compute nodes have no internet.** Download everything (packages, Mathlib cache, model weights) on the login node. A job that needs a download will fail.
 - **Login nodes kill memory-hungry processes.** If a command ends with just `Killed` and no Python traceback, it ran out of memory. Run it inside a job instead: `srun --account=$ACCOUNT --mem=32G --time=0:30:00 <command>`.
 - **Where you submit from matters.** Slurm resolves `--output=logs/...` against the directory you ran `sbatch` from, and doesn't create `logs/`. If that directory is missing, the job fails with no log at all.
-- **Placeholders.** `<jobid>`, `<k>` and similar in this file are placeholders. Replace them with real values or a wildcard (`logs/embed_*.out`); typed literally, bash reads `<` as a redirect and fails with `No such file or directory`.
 - **Keep everything inside the clone.** Put every output path under `$WORK/outputs/`, which git ignores, so nothing leaks into the parent directory or your home directory. `git pull` stays safe: `outputs/`, `logs/`, the `.env` files and `LeanGraphSearch/{data,external}/` are all ignored.
 
 ---
-
-## 0. Local tests (laptop, a few minutes on CPU)
-
-```bash
-pip install torch numpy scipy pytest      # in the repo's .venv
-python -m pytest training/tests -q
-```
-
-What the tests cover:
-- **Data handling:** name normalisation, the alignment check, helper grouping, cycles, the dependency order, and labels.
-- **Correctness:** the prefix graph compared against a slow reference version, and a leakage test.
-- **Model:** forward and backward passes for any set of relations, in both fp32 and bf16.
-- **Runs:** short smoke runs in both `--targets` modes, and an exact-resume test.
-- **Graph build:** `test_build_graphs_on_sample` runs LeanGraphSearch's builder on the local 806-record sample. It is skipped unless LeanGraphSearch's requirements (httpx, openai, …) are installed.
-
-Two `sparse CSR tensor support is in beta` / invariant-check warnings are expected and harmless.
 
 ## 1. One-time setup (login node)
 
@@ -72,8 +53,6 @@ nano setup_scripts/.env                     # or vim; Ctrl+O, Enter, Ctrl+X save
 | `training/.env` | `train.sbatch` | `VENV`, `GRAPH_DIR`, `EMB_DIR`, `RUN_NAME`, `RUN_DIR`, `FINAL_DIR` |
 
 Rules:
-- **Files starting with `.` are hidden.** Use `ls -a` to see them.
-- **The lines are settings, not commands.** Edit them in a text editor; don't paste `DECLS=...` into the shell prefixed by a file name.
 - **Keep paths consistent across files.** `VENV` is the same in all three. `EMB_DIR` (setup and training) is the same directory as `OUT_DIR` (embeddings). `DECLS` is the same file as `DATA`. `GRAPH_DIR` is the same in setup and training.
 - **Keep everything in the clone.** Put every path under `$WORK/outputs/`. In `training/.env`, set `RUN_DIR=$WORK/outputs/runs/$RUN_NAME` and `FINAL_DIR=$RUN_DIR`.
 - **Scripts load the `.env` files themselves, but your shell doesn't.** Before using `$VENV`, `$ACCOUNT` or the others interactively, run `set -a; source <file>; set +a`. A plain `source` doesn't export them, and without either, `--account=$ACCOUNT` expands to nothing.
@@ -101,7 +80,7 @@ Notes:
 
 ## 2. Extract Mathlib declarations (if needed)
 
-This runs jixia over every Mathlib file. It needs Mathlib and jixia inside `LeanGraphSearch/external/`, and the Lean toolchain. Do the setup on the login node (it needs internet), from the repo root:
+This runs jixia over every Mathlib file. It needs Mathlib and jixia inside `LeanGraphSearch/external/`, and the Lean toolchain. Do the setup on the login node (it needs internet), from the repo root (do each step one at a time to ensure no errors):
 
 ```bash
 set -a; source setup_scripts/.env; set +a
@@ -142,7 +121,7 @@ Notes:
 
 ## 3. Embeddings (if needed)
 
-Submit from **`setup_scripts/`** (the embedding scripts resolve paths relative to it, and their logs go to `setup_scripts/logs/`):
+Submit from **`setup_scripts/`** (the embedding scripts resolve paths relative to it, and their logs go to `setup_scripts/logs/`)[Once again do the steps one at a time checking for errors as you go]:
 
 ```bash
 cd setup_scripts
@@ -259,6 +238,7 @@ sbatch --account=$ACCOUNT training/train.sbatch              # uses RUN_NAME fro
 - **Resubmitting** the same `RUN_NAME` resumes it, or exits immediately if `DONE` exists.
 - **Settings are fixed for a run.** Changing a setting that affects results (relations, targets, dim, seed, …) for an existing run is refused. Use a new `RUN_NAME` instead.
 - **Epochs:** `--epochs` defaults to 1. To train further, resubmit the same run with a larger `--epochs`; that's allowed.
+- **Results from paper** the results from the paper were reported from a model trained using the following flags: --dim 256 --head-hidden 1024 --rounds 1 --epochs 20
 
 **Useful `train.py` options** (append after `train.sbatch`):
 
