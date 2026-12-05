@@ -1,9 +1,4 @@
 # Running the pipeline on Vulcan
-
-These are the steps for running everything, from Mathlib declarations to a trained model, on the Alliance Vulcan cluster. `PLAN.md` explains the design and `HANDOFF.md` explains the code. Do every step from the **repo root** unless a step says otherwise.
-
-> Status: steps 2–3 (extraction and embeddings) have run on Vulcan. Step 4 needs a de-duplication step for the full extraction (see step 4). Steps 5–7 haven't run on the cluster yet.
-
 ## Overview
 
 | Step | What | Where | Script | Output |
